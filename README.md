@@ -16,7 +16,7 @@ The script copies threads from `~/.chatgpt-2` into `~/.chatgpt-3`. That includes
 ## Requirements
 
 - macOS with the ChatGPT desktop app (Codex)
-- Python 3.11+ (standard library only)
+- Python 3.11+ (standard library only). `--pinned-only` with compressed rollouts needs Python 3.14+ or the `zstd` command
 - Both homes must have been opened at least once while signed in, with the same app version
 - **Quit every ChatGPT app instance** before `--apply` or `--restore`. The script refuses to write while the app is running.
 
@@ -35,13 +35,22 @@ python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3 -
 python3 transfer_codex_sessions.py --target ~/.chatgpt-3 --restore ~/.chatgpt-3.transfer-backup-<timestamp>
 ```
 
+### Pinned threads only
+
+```sh
+python3 transfer_codex_sessions.py --source ~/.codex --target ~/.chatgpt-2 --pinned-only          # dry run
+python3 transfer_codex_sessions.py --source ~/.codex --target ~/.chatgpt-2 --pinned-only --apply
+```
+
+`--pinned-only` copies the pinned threads and the subagent threads they spawned, plus only their files, projects and settings. Global prompt history and ambient suggestions are left out. A pinned thread that is already in the target is skipped, so its pin state there does not change.
+
 The source home is only read, never modified. You can run the script again safely: threads that are already in the target are skipped.
 
 ## What gets transferred
 
 | What                                                                                          | How                                                                                                                                         |
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rollout files (`sessions/`, `archived_sessions/`)                                             | Copied byte for byte. A target file that already exists is kept.                                                                            |
+| Rollout files (`sessions/`, `archived_sessions/`)                                             | Copied byte for byte, whether plain `.jsonl` or compressed `.jsonl.zst`. A target file that already exists is kept. A thread whose rollout no longer exists is skipped with a warning.                                                                            |
 | Thread assets (`visualizations/`, `ambient-suggestions/`, `attachments/`, `generated_images/`) | Copied. A target file that already exists is kept.                                                                                          |
 | `state_5.sqlite`                                                                              | Thread rows are inserted with `rollout_path` rewritten to the target home. Sections, read receipts, attachments, tools and spawn edges are also copied. Projects are matched by their root paths, or created. |
 | `thread_history_1.sqlite`, `goals_1.sqlite`, `queue_1.sqlite`, `memories_1.sqlite`             | Rows for the transferred threads are copied. A database that is missing from the target is created.                                         |

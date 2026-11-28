@@ -5,10 +5,13 @@ Every thread (completed, failed, interrupted, archived) is copied from the sourc
 home into the target home. Login files (auth.json, installation_id) and
 account-bound settings are never touched, so each home keeps its own login.
 
+Pass --pinned-only to copy just the pinned threads and the subagent threads they spawned.
+
 Defaults to a dry run. Pass --apply to write. Quit every ChatGPT app instance first.
 
     python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3
     python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3 --apply
+    python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3 --pinned-only --apply
     python3 transfer_codex_sessions.py --target ~/.chatgpt-3 --restore ~/.chatgpt-3.transfer-backup-<timestamp>
 """
 
@@ -77,6 +80,9 @@ COPIED_IF_MISSING_SETTING_PREFIXES = ("thread-client-id-v1:", "thread-reference-
 PROJECT_EXPANDED_SETTING_PREFIX = "sidebar-project-expanded-v1-codex:"
 UNIFIED_PROJECT_ORDER_PREFIX = "codex:project:"
 APP_SERVER_PROJECT_SETTING = "app-server-project-id-by-legacy-project-id-by-host"
+COMPRESSED_ROLLOUT_SUFFIX = ".zst"
+PINNED_SECTION_NAME = "Pinned"
+ATTACHMENT_REFERENCE = re.compile(rb"attachments/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 BARE_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -85,10 +91,24 @@ class TransferError(Exception):
 
 
 @dataclass
+class Selection:
+    """What a partial transfer is limited to."""
+
+    thread_ids: set[str]
+    legacy_project_ids: set[str] = field(default_factory=set)
+    app_server_project_ids: set[str] = field(default_factory=set)
+
+    def mentions_thread(self, text: object) -> bool:
+        return isinstance(text, str) and any(thread_id in text for thread_id in self.thread_ids)
+
+
+@dataclass
 class TransferContext:
     source_home: Path
     target_home: Path
     apply: bool
+    pinned_only: bool = False
+    selection: Selection | None = None
     backup_directory: Path | None = None
     created_files: list[str] = field(default_factory=list)
     created_directories: list[str] = field(default_factory=list)
@@ -263,14 +283,122 @@ def read_target_thread_ids(context: TransferContext) -> set[str]:
         return {row[0] for row in connection.execute("SELECT id FROM threads")}
 
 
-def check_rollouts(context: TransferContext, transferred_threads: list[dict[str, object]]) -> None:
+def find_rollout(rollout_path: Path) -> Path | None:
+    """The app compresses older rollouts to <name>.jsonl.zst but keeps the .jsonl path in its database."""
+    for candidate in (rollout_path, Path(f"{rollout_path}{COMPRESSED_ROLLOUT_SUFFIX}")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def other_rollout_variant(path: Path) -> Path:
+    if path.suffix == COMPRESSED_ROLLOUT_SUFFIX:
+        return path.with_suffix("")
+    return Path(f"{path}{COMPRESSED_ROLLOUT_SUFFIX}")
+
+
+def check_rollouts(context: TransferContext, transferred_threads: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return the threads that can be transferred, skipping those whose rollout no longer exists."""
+    available_threads = []
     for thread in transferred_threads:
-        source_rollout = Path(str(thread["rollout_path"]))
-        if not source_rollout.is_file():
-            raise TransferError(f"rollout for thread {thread['id']} is missing: {source_rollout}")
+        recorded_path = Path(str(thread["rollout_path"]))
+        source_rollout = find_rollout(recorded_path)
+        if source_rollout is None:
+            print(f"WARNING: skipped thread {thread['id']}, its rollout is missing: {recorded_path}")
+            continue
         target_rollout = rebase_into_target(context, str(source_rollout))
         if target_rollout.exists() and not filecmp.cmp(source_rollout, target_rollout, shallow=False):
             raise TransferError(f"target already has a different file at {target_rollout}")
+        available_threads.append(thread)
+    return available_threads
+
+
+def read_pinned_thread_ids(context: TransferContext) -> set[str]:
+    with contextlib.closing(sqlite3.connect(read_only_uri(context.source_home / STATE_DATABASE), uri=True)) as connection:
+        columns = table_columns(connection, "main", "threads")
+        pinned_ids = set()
+        if "is_pinned" in columns:
+            pinned_ids.update(row[0] for row in connection.execute("SELECT id FROM threads WHERE is_pinned"))
+        if "thread_section_id" in columns:
+            rows = connection.execute(
+                "SELECT threads.id FROM threads JOIN thread_sections ON thread_sections.id = threads.thread_section_id "
+                "WHERE thread_sections.name = ?",
+                (PINNED_SECTION_NAME,),
+            )
+            pinned_ids.update(row[0] for row in rows)
+    raw_pinned = read_settings(context.source_home / SETTINGS_DATABASE).get(("global", "pinned-thread-ids"))
+    if raw_pinned is not None:
+        pinned_ids.update(json.loads(raw_pinned))
+    return pinned_ids
+
+
+def add_spawned_thread_ids(context: TransferContext, thread_ids: set[str]) -> set[str]:
+    with contextlib.closing(sqlite3.connect(read_only_uri(context.source_home / STATE_DATABASE), uri=True)) as connection:
+        if not table_columns(connection, "main", "thread_spawn_edges"):
+            return set(thread_ids)
+        edges = connection.execute("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges").fetchall()
+    selected_ids = set(thread_ids)
+    while True:
+        child_ids = {child for parent, child in edges if parent in selected_ids} - selected_ids
+        if not child_ids:
+            return selected_ids
+        selected_ids |= child_ids
+
+
+def build_selection(context: TransferContext, threads: list[dict[str, object]]) -> Selection:
+    selection = Selection(thread_ids={str(thread["id"]) for thread in threads})
+    settings = read_settings(context.source_home / SETTINGS_DATABASE)
+    assignments = json.loads(settings.get(("global", "thread-project-assignments"), "{}"))
+    for thread_id, assignment in assignments.items():
+        if thread_id in selection.thread_ids and "projectId" in assignment:
+            selection.legacy_project_ids.add(assignment["projectId"])
+    selection.app_server_project_ids = {str(thread["project_id"]) for thread in threads if thread.get("project_id")}
+    for host_projects in json.loads(settings.get(("global", APP_SERVER_PROJECT_SETTING), "{}")).values():
+        for legacy_project_id, app_server_project_id in host_projects.items():
+            if legacy_project_id in selection.legacy_project_ids:
+                selection.app_server_project_ids.add(app_server_project_id)
+            if app_server_project_id in selection.app_server_project_ids:
+                selection.legacy_project_ids.add(legacy_project_id)
+    return selection
+
+
+def read_rollout_bytes(path: Path) -> bytes:
+    if path.suffix != COMPRESSED_ROLLOUT_SUFFIX:
+        return path.read_bytes()
+    try:
+        from compression import zstd  # Python 3.14+
+
+        return zstd.decompress(path.read_bytes())
+    except ImportError:
+        zstd_command = shutil.which("zstd")
+        if zstd_command is None:
+            raise TransferError("reading compressed rollouts needs Python 3.14+ or the zstd command") from None
+        return subprocess.run([zstd_command, "-dc", str(path)], capture_output=True, check=True).stdout
+
+
+def selected_file_filter(
+    context: TransferContext, transferred_threads: list[dict[str, object]]
+) -> Callable[[Path], bool] | None:
+    """Limit copied files to the selection. None means copy everything."""
+    selection = context.selection
+    if selection is None:
+        return None
+    rollouts = set()
+    attachment_ids = set()
+    for thread in transferred_threads:
+        rollout = find_rollout(Path(str(thread["rollout_path"])))
+        rollouts.add(rebase_into_target(context, str(rollout)).relative_to(context.target_home))
+        attachment_ids.update(match.decode() for match in ATTACHMENT_REFERENCE.findall(read_rollout_bytes(rollout)))
+
+    def include(relative_path: Path) -> bool:
+        top_directory = relative_path.parts[0]
+        if top_directory in ROLLOUT_DIRECTORIES:
+            return relative_path in rollouts
+        if top_directory == "attachments":
+            return len(relative_path.parts) > 2 and relative_path.parts[1] in attachment_ids
+        return any(part in selection.thread_ids for part in relative_path.parts)
+
+    return include
 
 
 def read_settings(path: Path) -> dict[tuple[str, str], str]:
@@ -339,32 +467,45 @@ def write_manifest(context: TransferContext) -> None:
     (context.backup_directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
-def merge_directory_tree(context: TransferContext, directory_name: str) -> None:
+def create_directories(context: TransferContext, directory: Path) -> None:
+    missing_directories = []
+    while directory != context.target_home and not directory.exists():
+        missing_directories.append(directory)
+        directory = directory.parent
+    for missing_directory in reversed(missing_directories):
+        missing_directory.mkdir()
+        context.created_directories.append(context.relative_to_target(missing_directory))
+
+
+def merge_directory_tree(
+    context: TransferContext, directory_name: str, include: Callable[[Path], bool] | None = None
+) -> None:
     source_directory = context.source_home / directory_name
     if not source_directory.is_dir():
         return
     copied_files = 0
     kept_files = 0
-    target_root = context.target_home / directory_name
-    if context.apply and not target_root.exists():
-        target_root.mkdir()
-        context.created_directories.append(directory_name)
+    if context.apply and include is None:
+        create_directories(context, context.target_home / directory_name)
     for source_path in sorted(source_directory.rglob("*")):
-        target_path = context.target_home / source_path.relative_to(context.source_home)
+        relative_path = source_path.relative_to(context.source_home)
+        target_path = context.target_home / relative_path
         if source_path.is_dir():
-            if target_path.exists():
-                continue
-            if context.apply:
-                target_path.mkdir(parents=True)
-                context.created_directories.append(context.relative_to_target(target_path))
+            if context.apply and include is None:
+                create_directories(context, target_path)
+            continue
+        if include is not None and not include(relative_path):
             continue
         if target_path.exists():
             if not filecmp.cmp(source_path, target_path, shallow=False):
                 print(f"WARNING: kept existing different target file {target_path}")
             kept_files += 1
             continue
+        if directory_name in ROLLOUT_DIRECTORIES and other_rollout_variant(target_path).exists():
+            kept_files += 1
+            continue
         if context.apply:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
+            create_directories(context, target_path.parent)
             shutil.copy2(source_path, target_path)
             context.created_files.append(context.relative_to_target(target_path))
         copied_files += 1
@@ -386,8 +527,11 @@ def merge_projects(connection: sqlite3.Connection, context: TransferContext) -> 
         roots_of("main", row[0]): row[0] for row in connection.execute("SELECT id FROM main.projects")
     }
     next_position = connection.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM main.projects").fetchone()[0]
+    selection = context.selection
     for source_project in connection.execute("SELECT * FROM source.projects ORDER BY position").fetchall():
         project = dict(source_project)
+        if selection is not None and project["id"] not in selection.app_server_project_ids:
+            continue
         roots = roots_of("source", project["id"])
         project_mapping.root_paths.update(roots)
         existing_project_id = target_project_by_roots.get(roots)
@@ -406,6 +550,8 @@ def merge_projects(connection: sqlite3.Connection, context: TransferContext) -> 
         context.log(f"project {project['name']!r}: created with roots {list(roots)}")
     for key_row in connection.execute("SELECT * FROM source.project_idempotency_keys").fetchall():
         idempotency_key = dict(key_row)
+        if selection is not None and idempotency_key["project_id"] not in project_mapping.app_server:
+            continue
         idempotency_key["project_id"] = project_mapping.app_server.get(idempotency_key["project_id"], idempotency_key["project_id"])
         insert_row(connection, "project_idempotency_keys", idempotency_key)
     return project_mapping
@@ -578,7 +724,10 @@ class SettingsMerger:
             tuple(project.get("rootPaths", [])): legacy_project_id
             for legacy_project_id, project in target_projects.items()
         }
+        selection = self.context.selection
         for legacy_project_id, project in source_projects.items():
+            if selection is not None and legacy_project_id not in selection.legacy_project_ids:
+                continue
             roots = tuple(project.get("rootPaths", []))
             self.project_mapping.root_paths.update(roots)
             self.project_mapping.legacy[legacy_project_id] = target_project_by_roots.get(roots, legacy_project_id)
@@ -649,9 +798,43 @@ class SettingsMerger:
         target_value[target_host_key] = target_projects
         self.set_value(scope, key, target_value)
 
+    def narrow_to_selection(self, key: str, value: object) -> object:
+        """Drop the parts of a source setting that belong to threads or projects outside the selection."""
+        selection = self.context.selection
+        if selection is None:
+            return value
+        projects = selection.legacy_project_ids
+        if key.startswith(COPIED_IF_MISSING_SETTING_PREFIXES):
+            return value if selection.mentions_thread(key) else None
+        if key.startswith(PROJECT_EXPANDED_SETTING_PREFIX):
+            return value if key.removeprefix(PROJECT_EXPANDED_SETTING_PREFIX) in projects else None
+        if key in ("local-projects", "project-appearances"):
+            return {entry_key: entry for entry_key, entry in value.items() if entry_key in projects}
+        if key == "project-order":
+            return [item for item in value if item in projects]
+        if key == "unified-sidebar-project-order-v1":
+            return [item for item in value if item.removeprefix(UNIFIED_PROJECT_ORDER_PREFIX) in projects]
+        if key == APP_SERVER_PROJECT_SETTING:
+            return {
+                host: {legacy: app_id for legacy, app_id in host_projects.items() if legacy in projects}
+                for host, host_projects in value.items()
+            }
+        if isinstance(value, dict):
+            return {
+                entry_key: entry
+                for entry_key, entry in value.items()
+                if selection.mentions_thread(entry_key) or selection.mentions_thread(entry)
+            }
+        if isinstance(value, list):
+            return [item for item in value if selection.mentions_thread(item)]
+        return value
+
     def merge_setting(self, source_scope: str, key: str, source_value: object) -> None:
         scope = self.map_scope(source_scope)
         if scope is None:
+            return
+        source_value = self.narrow_to_selection(key, source_value)
+        if self.context.selection is not None and source_value in (None, {}, []):
             return
         if key in DICTIONARY_SETTINGS:
             self.merge_dictionary(scope, key, source_value)
@@ -816,9 +999,14 @@ def verify(context: TransferContext, transferred_threads: list[dict[str, object]
             if row is None:
                 problems.append(f"thread {thread['id']} missing from target")
                 continue
-            rollout_path = Path(row[0])
-            if not rollout_path.is_relative_to(context.target_home) or not rollout_path.is_file():
-                problems.append(f"thread {thread['id']} rollout path invalid: {rollout_path}")
+            rollout_path = find_rollout(Path(row[0]))
+            if rollout_path is None or not rollout_path.is_relative_to(context.target_home):
+                problems.append(f"thread {thread['id']} rollout path invalid: {row[0]}")
+                continue
+            if rollout_path.suffix == COMPRESSED_ROLLOUT_SUFFIX:
+                source_rollout = context.source_home / rollout_path.relative_to(context.target_home)
+                if not (source_rollout.is_file() and filecmp.cmp(source_rollout, rollout_path, shallow=False)):
+                    problems.append(f"thread {thread['id']} compressed rollout differs from the source")
                 continue
             with rollout_path.open() as rollout_file:
                 if str(thread["id"]) not in rollout_file.readline():
@@ -842,22 +1030,38 @@ def transfer(context: TransferContext) -> None:
     source_owner, target_owner = read_settings_owners(context)
     source_threads = read_source_threads(context)
     target_thread_ids = read_target_thread_ids(context)
-    transferred_threads = [thread for thread in source_threads if thread["id"] not in target_thread_ids]
+    wanted_threads = source_threads
+    if context.pinned_only:
+        pinned_ids = read_pinned_thread_ids(context) & {str(thread["id"]) for thread in source_threads}
+        if not pinned_ids:
+            raise TransferError("the source home has no pinned threads")
+        selected_ids = add_spawned_thread_ids(context, pinned_ids)
+        wanted_threads = [thread for thread in source_threads if thread["id"] in selected_ids]
+        context.log(f"pinned only: {len(pinned_ids)} pinned threads, {len(wanted_threads) - len(pinned_ids)} spawned by them")
+        for thread in wanted_threads:
+            if thread["id"] in pinned_ids and thread["id"] in target_thread_ids:
+                context.log(f"  {thread['id']} is already in the target, its pin state there is left as is")
+    new_threads = [thread for thread in wanted_threads if thread["id"] not in target_thread_ids]
+    transferred_threads = check_rollouts(context, new_threads)
     transferred_thread_ids = [str(thread["id"]) for thread in transferred_threads]
+    skipped_ids = {str(thread["id"]) for thread in new_threads} - set(transferred_thread_ids)
+    available_threads = [thread for thread in wanted_threads if str(thread["id"]) not in skipped_ids]
+    if context.pinned_only:
+        context.selection = build_selection(context, available_threads)
     context.log(
-        f"{len(source_threads)} source threads, {len(source_threads) - len(transferred_threads)} already in target, "
-        f"{len(transferred_threads)} to transfer"
+        f"{len(wanted_threads)} source threads, {len(wanted_threads) - len(new_threads)} already in target, "
+        f"{len(skipped_ids)} skipped, {len(transferred_threads)} to transfer"
     )
     for thread in transferred_threads:
         archived = " (archived)" if thread["archived"] else ""
         label = thread["name"] or thread["title"] or ""
         context.log(f"  {thread['id']}  {label!s:.60}{archived}")
-    check_rollouts(context, transferred_threads)
+    include_file = selected_file_filter(context, transferred_threads)
     if context.apply:
         create_backup(context)
     try:
         for directory_name in (*ROLLOUT_DIRECTORIES, *THREAD_ASSET_DIRECTORIES):
-            merge_directory_tree(context, directory_name)
+            merge_directory_tree(context, directory_name, include_file)
         project_mapping = merge_state_database(context, transferred_thread_ids)
         for file_name in (HISTORY_DATABASE, *AUXILIARY_THREAD_DATABASES):
             merge_thread_database(context, file_name, transferred_thread_ids)
@@ -867,7 +1071,7 @@ def transfer(context: TransferContext) -> None:
         settings_merger.write()
         relevant_paths = project_mapping.root_paths | {str(thread["cwd"]) for thread in transferred_threads}
         merge_config(context, relevant_paths)
-        merge_session_index(context, {str(thread["id"]) for thread in source_threads})
+        merge_session_index(context, {str(thread["id"]) for thread in available_threads})
     finally:
         write_manifest(context)
     if not context.apply:
@@ -906,6 +1110,7 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, help="CODEX_HOME to copy threads from")
     parser.add_argument("--target", type=Path, required=True, help="CODEX_HOME to copy threads into")
+    parser.add_argument("--pinned-only", action="store_true", help="copy only pinned threads and their subagent threads")
     parser.add_argument("--apply", action="store_true", help="write changes (default is a dry run)")
     parser.add_argument("--restore", type=Path, metavar="BACKUP_DIRECTORY", help="undo a previous --apply run")
     arguments = parser.parse_args()
@@ -925,6 +1130,7 @@ def main() -> int:
             source_home=arguments.source.expanduser().absolute(),
             target_home=target_home,
             apply=arguments.apply,
+            pinned_only=arguments.pinned_only,
         )
         transfer(context)
     except TransferError as error:
