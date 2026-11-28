@@ -1,0 +1,937 @@
+#!/usr/bin/env python3
+"""Transfer ChatGPT/Codex desktop threads from one CODEX_HOME to another.
+
+Every thread (completed, failed, interrupted, archived) is copied from the source
+home into the target home. Login files (auth.json, installation_id) and
+account-bound settings are never touched, so each home keeps its own login.
+
+Defaults to a dry run. Pass --apply to write. Quit every ChatGPT app instance first.
+
+    python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3
+    python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3 --apply
+    python3 transfer_codex_sessions.py --target ~/.chatgpt-3 --restore ~/.chatgpt-3.transfer-backup-<timestamp>
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import filecmp
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+STATE_DATABASE = "state_5.sqlite"
+HISTORY_DATABASE = "thread_history_1.sqlite"
+AUXILIARY_THREAD_DATABASES = ("goals_1.sqlite", "queue_1.sqlite", "memories_1.sqlite")
+CATALOG_DATABASE = "sqlite/codex.db"
+SETTINGS_DATABASE = ".codex-global-state.sqlite"
+BACKED_UP_DATABASES = (
+    STATE_DATABASE,
+    HISTORY_DATABASE,
+    *AUXILIARY_THREAD_DATABASES,
+    CATALOG_DATABASE,
+    SETTINGS_DATABASE,
+)
+BACKED_UP_FILES = ("config.toml", "session_index.jsonl")
+ROLLOUT_DIRECTORIES = ("sessions", "archived_sessions")
+THREAD_ASSET_DIRECTORIES = ("visualizations", "ambient-suggestions", "attachments", "generated_images")
+TRIGGER_MAINTAINED_TABLES = frozenset({"queued_thread_revisions"})
+STATE_THREAD_TABLES = (
+    ("thread_read_receipts", "thread_id"),
+    ("thread_attachments", "thread_id"),
+    ("thread_dynamic_tools", "thread_id"),
+    ("guardian_review_feedback", "thread_id"),
+    ("thread_spawn_edges", "child_thread_id"),
+    ("session_model_ids", "session_id"),
+)
+LOCAL_CATALOG_HOST = "local"
+SIGNED_OUT_OWNER = "signed-out"
+OWNER_SCOPE_PREFIX = "electron-owner-atoms:"
+OWNER_VALUE_PREFIX = "electron-owner-value:"
+TRANSFERRED_SCOPES = frozenset({"global", "atom"})
+
+DICTIONARY_SETTINGS = frozenset(
+    {
+        "thread-descriptions-v1",
+        "thread-project-membership-host-ids",
+        "client-thread-bindings-v1",
+        "heartbeat-thread-permissions-by-id",
+        "thread-user-activity-times-v1",
+        "recent-workspace-files-v3",
+        "composer-prompt-drafts-v2",
+        "queued-follow-ups",
+    }
+)
+OWNER_VALUE_DICTIONARY_SETTINGS = frozenset({"thread-projectless-output-directories", "thread-workspace-root-hints"})
+LIST_SETTINGS = frozenset({"projectless-thread-ids"})
+COPIED_IF_MISSING_SETTING_PREFIXES = ("thread-client-id-v1:", "thread-reference-capability:")
+PROJECT_EXPANDED_SETTING_PREFIX = "sidebar-project-expanded-v1-codex:"
+UNIFIED_PROJECT_ORDER_PREFIX = "codex:project:"
+APP_SERVER_PROJECT_SETTING = "app-server-project-id-by-legacy-project-id-by-host"
+BARE_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class TransferError(Exception):
+    pass
+
+
+@dataclass
+class TransferContext:
+    source_home: Path
+    target_home: Path
+    apply: bool
+    backup_directory: Path | None = None
+    created_files: list[str] = field(default_factory=list)
+    created_directories: list[str] = field(default_factory=list)
+    backed_up_files: list[str] = field(default_factory=list)
+    absent_files: list[str] = field(default_factory=list)
+
+    def log(self, message: str) -> None:
+        prefix = "" if self.apply else "[dry-run] "
+        print(f"{prefix}{message}")
+
+    def relative_to_target(self, path: Path) -> str:
+        return str(path.relative_to(self.target_home))
+
+
+@dataclass
+class ProjectMapping:
+    app_server: dict[str, str] = field(default_factory=dict)
+    legacy: dict[str, str] = field(default_factory=dict)
+    root_paths: set[str] = field(default_factory=set)
+
+
+def quote_identifier(identifier: str) -> str:
+    escaped = identifier.replace('"', '""')
+    return f'"{escaped}"'
+
+
+def read_only_uri(path: Path) -> str:
+    return f"{path.as_uri()}?mode=ro"
+
+
+def table_columns(connection: sqlite3.Connection, schema: str, table: str) -> list[str]:
+    return [row[1] for row in connection.execute(f"PRAGMA {schema}.table_info({quote_identifier(table)})")]
+
+
+def table_names(connection: sqlite3.Connection, schema: str) -> list[str]:
+    rows = connection.execute(
+        f"SELECT name FROM {schema}.sqlite_master "
+        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations' ORDER BY name"
+    )
+    return [row[0] for row in rows]
+
+
+def migration_versions(connection: sqlite3.Connection, schema: str) -> set[int]:
+    if not table_columns(connection, schema, "_sqlx_migrations"):
+        return set()
+    return {row[0] for row in connection.execute(f"SELECT version FROM {schema}._sqlx_migrations")}
+
+
+def find_running_app_processes() -> list[str]:
+    output = subprocess.run(["ps", "-Ax", "-o", "pid=,comm="], capture_output=True, text=True, check=True).stdout
+    return [line.strip() for line in output.splitlines() if "/ChatGPT.app/Contents/" in line]
+
+
+def ensure_app_closed(strict: bool) -> None:
+    running_processes = find_running_app_processes()
+    if not running_processes:
+        return
+    message = f"ChatGPT app is running ({len(running_processes)} processes). Quit every instance first."
+    if strict:
+        raise TransferError(message)
+    print(f"WARNING: {message}")
+
+
+def open_merge_connection(target_path: Path, source_path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(target_path.as_uri(), uri=True, isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("ATTACH DATABASE ? AS source", (read_only_uri(source_path),))
+    return connection
+
+
+def load_transfer_thread_ids(connection: sqlite3.Connection, thread_ids: list[str]) -> None:
+    connection.execute("CREATE TEMP TABLE IF NOT EXISTS transfer_thread_ids (id TEXT PRIMARY KEY)")
+    connection.execute("DELETE FROM temp.transfer_thread_ids")
+    connection.executemany(
+        "INSERT INTO temp.transfer_thread_ids (id) VALUES (?)", [(thread_id,) for thread_id in thread_ids]
+    )
+
+
+def count_foreign_key_violations(connection: sqlite3.Connection) -> int:
+    return len(connection.execute("PRAGMA main.foreign_key_check").fetchall())
+
+
+@contextlib.contextmanager
+def merge_transaction(connection: sqlite3.Connection, context: TransferContext) -> Iterator[None]:
+    violations_before = count_foreign_key_violations(connection)
+    connection.execute("BEGIN IMMEDIATE")
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    try:
+        yield
+        violations_after = count_foreign_key_violations(connection)
+        if violations_after > violations_before:
+            raise TransferError(f"merge would add {violations_after - violations_before} foreign key violations")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT" if context.apply else "ROLLBACK")
+
+
+def ensure_columns_compatible(connection: sqlite3.Connection, table: str, source_columns: list[str]) -> None:
+    target_columns = table_columns(connection, "main", table)
+    if not target_columns:
+        raise TransferError(f"target is missing table {table}; open the target home once with the same app version")
+    missing_columns = [column for column in source_columns if column not in target_columns]
+    if missing_columns:
+        raise TransferError(f"target table {table} lacks columns {missing_columns}; update the app and open the target once")
+
+
+def copy_thread_rows(connection: sqlite3.Connection, table: str, thread_column: str) -> int:
+    source_columns = table_columns(connection, "source", table)
+    if not source_columns:
+        return 0
+    ensure_columns_compatible(connection, table, source_columns)
+    column_list = ", ".join(quote_identifier(column) for column in source_columns)
+    cursor = connection.execute(
+        f"INSERT OR IGNORE INTO main.{quote_identifier(table)} ({column_list}) "
+        f"SELECT {column_list} FROM source.{quote_identifier(table)} "
+        f"WHERE {quote_identifier(thread_column)} IN (SELECT id FROM temp.transfer_thread_ids)"
+    )
+    return cursor.rowcount
+
+
+def insert_row(connection: sqlite3.Connection, table: str, row: dict[str, object]) -> int:
+    columns = list(row)
+    column_list = ", ".join(quote_identifier(column) for column in columns)
+    placeholders = ", ".join("?" for _ in columns)
+    cursor = connection.execute(
+        f"INSERT OR IGNORE INTO main.{quote_identifier(table)} ({column_list}) VALUES ({placeholders})",
+        [row[column] for column in columns],
+    )
+    return cursor.rowcount
+
+
+def rebase_into_target(context: TransferContext, path_text: str) -> Path:
+    path = Path(path_text)
+    for source_root in (context.source_home, context.source_home.resolve()):
+        if path.is_relative_to(source_root):
+            return context.target_home / path.relative_to(source_root)
+    raise TransferError(f"path {path_text} is outside the source home {context.source_home}")
+
+
+def validate_homes(context: TransferContext) -> None:
+    for home in (context.source_home, context.target_home):
+        if not (home / STATE_DATABASE).is_file():
+            raise TransferError(f"{home} is not an initialised Codex home (missing {STATE_DATABASE})")
+    if context.source_home.resolve() == context.target_home.resolve():
+        raise TransferError("source and target are the same directory")
+    for file_name in (STATE_DATABASE, HISTORY_DATABASE):
+        source_path = context.source_home / file_name
+        target_path = context.target_home / file_name
+        if not (source_path.exists() and target_path.exists()):
+            continue
+        with contextlib.closing(sqlite3.connect(read_only_uri(target_path), uri=True)) as connection:
+            connection.execute("ATTACH DATABASE ? AS source", (read_only_uri(source_path),))
+            missing_versions = migration_versions(connection, "source") - migration_versions(connection, "main")
+        if missing_versions:
+            raise TransferError(
+                f"target {file_name} lacks migrations {sorted(missing_versions)}; open the target home once with the newer app"
+            )
+
+
+def read_source_threads(context: TransferContext) -> list[dict[str, object]]:
+    with contextlib.closing(sqlite3.connect(read_only_uri(context.source_home / STATE_DATABASE), uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute("SELECT * FROM threads ORDER BY created_at_ms, id").fetchall()
+    return [dict(row) for row in rows]
+
+
+def read_target_thread_ids(context: TransferContext) -> set[str]:
+    with contextlib.closing(sqlite3.connect(read_only_uri(context.target_home / STATE_DATABASE), uri=True)) as connection:
+        return {row[0] for row in connection.execute("SELECT id FROM threads")}
+
+
+def check_rollouts(context: TransferContext, transferred_threads: list[dict[str, object]]) -> None:
+    for thread in transferred_threads:
+        source_rollout = Path(str(thread["rollout_path"]))
+        if not source_rollout.is_file():
+            raise TransferError(f"rollout for thread {thread['id']} is missing: {source_rollout}")
+        target_rollout = rebase_into_target(context, str(source_rollout))
+        if target_rollout.exists() and not filecmp.cmp(source_rollout, target_rollout, shallow=False):
+            raise TransferError(f"target already has a different file at {target_rollout}")
+
+
+def read_settings(path: Path) -> dict[tuple[str, str], str]:
+    with contextlib.closing(sqlite3.connect(read_only_uri(path), uri=True)) as connection:
+        return {(row[0], row[1]): row[2] for row in connection.execute("SELECT scope, key, value FROM settings")}
+
+
+def read_owner_hash(settings: dict[tuple[str, str], str]) -> str | None:
+    raw_owner = settings.get(("global", "electron-renderer-content-owner"))
+    if raw_owner is None:
+        return None
+    owner = json.loads(raw_owner)
+    if not isinstance(owner, str) or owner == SIGNED_OUT_OWNER:
+        return None
+    return owner
+
+
+def read_settings_owners(context: TransferContext) -> tuple[str, str]:
+    source_owner = read_owner_hash(read_settings(context.source_home / SETTINGS_DATABASE))
+    target_owner = read_owner_hash(read_settings(context.target_home / SETTINGS_DATABASE))
+    if source_owner is None or target_owner is None:
+        raise TransferError("both homes must have been opened while signed in (no settings owner found)")
+    return source_owner, target_owner
+
+
+def create_backup(context: TransferContext) -> None:
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_directory = context.target_home.with_name(f"{context.target_home.name}.transfer-backup-{timestamp}")
+    backup_directory.mkdir()
+    context.backup_directory = backup_directory
+    for relative_path in BACKED_UP_DATABASES:
+        target_path = context.target_home / relative_path
+        if not target_path.exists():
+            context.absent_files.append(relative_path)
+            continue
+        backup_path = backup_directory / relative_path
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            contextlib.closing(sqlite3.connect(read_only_uri(target_path), uri=True)) as target_connection,
+            contextlib.closing(sqlite3.connect(backup_path)) as backup_connection,
+        ):
+            target_connection.backup(backup_connection)
+        context.backed_up_files.append(relative_path)
+    for relative_path in BACKED_UP_FILES:
+        target_path = context.target_home / relative_path
+        if not target_path.exists():
+            context.absent_files.append(relative_path)
+            continue
+        shutil.copy2(target_path, backup_directory / relative_path)
+        context.backed_up_files.append(relative_path)
+    write_manifest(context)
+    print(f"Backed up target state to {backup_directory}")
+
+
+def write_manifest(context: TransferContext) -> None:
+    if context.backup_directory is None:
+        return
+    manifest = {
+        "source_home": str(context.source_home),
+        "target_home": str(context.target_home),
+        "backed_up_files": context.backed_up_files,
+        "absent_files": context.absent_files,
+        "created_files": context.created_files,
+        "created_directories": context.created_directories,
+    }
+    (context.backup_directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+
+def merge_directory_tree(context: TransferContext, directory_name: str) -> None:
+    source_directory = context.source_home / directory_name
+    if not source_directory.is_dir():
+        return
+    copied_files = 0
+    kept_files = 0
+    target_root = context.target_home / directory_name
+    if context.apply and not target_root.exists():
+        target_root.mkdir()
+        context.created_directories.append(directory_name)
+    for source_path in sorted(source_directory.rglob("*")):
+        target_path = context.target_home / source_path.relative_to(context.source_home)
+        if source_path.is_dir():
+            if target_path.exists():
+                continue
+            if context.apply:
+                target_path.mkdir(parents=True)
+                context.created_directories.append(context.relative_to_target(target_path))
+            continue
+        if target_path.exists():
+            if not filecmp.cmp(source_path, target_path, shallow=False):
+                print(f"WARNING: kept existing different target file {target_path}")
+            kept_files += 1
+            continue
+        if context.apply:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_path, target_path)
+            context.created_files.append(context.relative_to_target(target_path))
+        copied_files += 1
+    context.log(f"{directory_name}/: copied {copied_files} files, {kept_files} already present")
+
+
+def merge_projects(connection: sqlite3.Connection, context: TransferContext) -> ProjectMapping:
+    project_mapping = ProjectMapping()
+    if not table_columns(connection, "source", "projects"):
+        return project_mapping
+
+    def roots_of(schema: str, project_id: str) -> tuple[str, ...]:
+        rows = connection.execute(
+            f"SELECT path FROM {schema}.project_roots WHERE project_id = ? ORDER BY position", (project_id,)
+        )
+        return tuple(row[0] for row in rows)
+
+    target_project_by_roots = {
+        roots_of("main", row[0]): row[0] for row in connection.execute("SELECT id FROM main.projects")
+    }
+    next_position = connection.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM main.projects").fetchone()[0]
+    for source_project in connection.execute("SELECT * FROM source.projects ORDER BY position").fetchall():
+        project = dict(source_project)
+        roots = roots_of("source", project["id"])
+        project_mapping.root_paths.update(roots)
+        existing_project_id = target_project_by_roots.get(roots)
+        if existing_project_id is not None:
+            project_mapping.app_server[project["id"]] = existing_project_id
+            context.log(f"project {project['name']!r}: reusing target project {existing_project_id}")
+            continue
+        if connection.execute("SELECT 1 FROM main.projects WHERE id = ?", (project["id"],)).fetchone():
+            raise TransferError(f"target project {project['id']} exists with different roots")
+        project["position"] = next_position
+        next_position += 1
+        insert_row(connection, "projects", project)
+        for position, root_path in enumerate(roots):
+            insert_row(connection, "project_roots", {"project_id": project["id"], "position": position, "path": root_path})
+        project_mapping.app_server[project["id"]] = project["id"]
+        context.log(f"project {project['name']!r}: created with roots {list(roots)}")
+    for key_row in connection.execute("SELECT * FROM source.project_idempotency_keys").fetchall():
+        idempotency_key = dict(key_row)
+        idempotency_key["project_id"] = project_mapping.app_server.get(idempotency_key["project_id"], idempotency_key["project_id"])
+        insert_row(connection, "project_idempotency_keys", idempotency_key)
+    return project_mapping
+
+
+def merge_state_database(context: TransferContext, thread_ids: list[str]) -> ProjectMapping:
+    connection = open_merge_connection(context.target_home / STATE_DATABASE, context.source_home / STATE_DATABASE)
+    with contextlib.closing(connection):
+        load_transfer_thread_ids(connection, thread_ids)
+        with merge_transaction(connection, context):
+            project_mapping = merge_projects(connection, context)
+            threads = connection.execute(
+                "SELECT * FROM source.threads WHERE id IN (SELECT id FROM temp.transfer_thread_ids)"
+            ).fetchall()
+            if threads:
+                ensure_columns_compatible(connection, "threads", list(threads[0].keys()))
+            copied_sections = 0
+            copied_threads = 0
+            for thread_row in threads:
+                thread = dict(thread_row)
+                thread["rollout_path"] = str(rebase_into_target(context, str(thread["rollout_path"])))
+                if thread["project_id"] is not None:
+                    thread["project_id"] = project_mapping.app_server.get(thread["project_id"], thread["project_id"])
+                if thread["thread_section_id"] is not None:
+                    section = connection.execute(
+                        "SELECT * FROM source.thread_sections WHERE id = ?", (thread["thread_section_id"],)
+                    ).fetchone()
+                    if section is not None:
+                        copied_sections += insert_row(connection, "thread_sections", dict(section))
+                copied_threads += insert_row(connection, "threads", thread)
+            context.log(f"{STATE_DATABASE}: threads +{copied_threads}, thread_sections +{copied_sections}")
+            for table, thread_column in STATE_THREAD_TABLES:
+                copied_rows = copy_thread_rows(connection, table, thread_column)
+                if copied_rows:
+                    context.log(f"{STATE_DATABASE}: {table} +{copied_rows}")
+    return project_mapping
+
+
+def thread_tables(connection: sqlite3.Connection, schema: str) -> list[str]:
+    return [
+        table
+        for table in table_names(connection, schema)
+        if table not in TRIGGER_MAINTAINED_TABLES and "thread_id" in table_columns(connection, schema, table)
+    ]
+
+
+def create_thread_database_from_source(
+    context: TransferContext, source_path: Path, target_path: Path, thread_ids: list[str]
+) -> None:
+    with contextlib.closing(sqlite3.connect(read_only_uri(source_path), uri=True)) as source_connection:
+        if not context.apply:
+            load_transfer_thread_ids(source_connection, thread_ids)
+            for table in thread_tables(source_connection, "main"):
+                row_count = source_connection.execute(
+                    f"SELECT COUNT(*) FROM {quote_identifier(table)} WHERE thread_id IN (SELECT id FROM temp.transfer_thread_ids)"
+                ).fetchone()[0]
+                context.log(f"{target_path.name}: would create with {table} {row_count} rows")
+            return
+        with contextlib.closing(sqlite3.connect(target_path)) as target_connection:
+            source_connection.backup(target_connection)
+            load_transfer_thread_ids(target_connection, thread_ids)
+            for table in thread_tables(target_connection, "main"):
+                target_connection.execute(
+                    f"DELETE FROM {quote_identifier(table)} WHERE thread_id NOT IN (SELECT id FROM temp.transfer_thread_ids)"
+                )
+                row_count = target_connection.execute(f"SELECT COUNT(*) FROM {quote_identifier(table)}").fetchone()[0]
+                context.log(f"{target_path.name}: created with {table} {row_count} rows")
+            target_connection.commit()
+
+
+def merge_thread_database(context: TransferContext, file_name: str, thread_ids: list[str]) -> None:
+    source_path = context.source_home / file_name
+    target_path = context.target_home / file_name
+    if not source_path.exists():
+        return
+    if not target_path.exists():
+        create_thread_database_from_source(context, source_path, target_path, thread_ids)
+        return
+    connection = open_merge_connection(target_path, source_path)
+    with contextlib.closing(connection):
+        load_transfer_thread_ids(connection, thread_ids)
+        with merge_transaction(connection, context):
+            for table in thread_tables(connection, "source"):
+                copied_rows = copy_thread_rows(connection, table, "thread_id")
+                context.log(f"{file_name}: {table} +{copied_rows}")
+
+
+def merge_catalog(context: TransferContext, thread_ids: list[str], project_mapping: ProjectMapping) -> None:
+    source_path = context.source_home / CATALOG_DATABASE
+    target_path = context.target_home / CATALOG_DATABASE
+    if not (source_path.exists() and target_path.exists()):
+        context.log("app catalog: missing in source or target, the app rebuilds it on launch")
+        return
+    connection = open_merge_connection(target_path, source_path)
+    with contextlib.closing(connection):
+        load_transfer_thread_ids(connection, thread_ids)
+        with merge_transaction(connection, context):
+            sync_state = connection.execute(
+                "SELECT observation_sequence FROM main.local_thread_catalog_sync_state WHERE host_id = ?",
+                (LOCAL_CATALOG_HOST,),
+            ).fetchone()
+            copied_rows = 0
+            if sync_state is None:
+                context.log(
+                    "WARNING: app catalog has no local host yet; the app's initial full scan "
+                    "will skip threads with an empty preview (e.g. interrupted before the first message)"
+                )
+            else:
+                catalog_rows = connection.execute(
+                    "SELECT * FROM source.local_thread_catalog "
+                    "WHERE host_id = ? AND thread_id IN (SELECT id FROM temp.transfer_thread_ids)",
+                    (LOCAL_CATALOG_HOST,),
+                ).fetchall()
+                for catalog_row in catalog_rows:
+                    catalog_entry = dict(catalog_row)
+                    catalog_entry["observation_sequence"] = sync_state[0]
+                    if catalog_entry["project_id"] is not None:
+                        catalog_entry["project_id"] = project_mapping.app_server.get(
+                            catalog_entry["project_id"], catalog_entry["project_id"]
+                        )
+                    copied_rows += insert_row(connection, "local_thread_catalog", catalog_entry)
+            # No forced full reconcile: it would flag threads that thread/list hides (empty preview) as missing.
+            context.log(f"app catalog: local_thread_catalog +{copied_rows}")
+
+
+class SettingsMerger:
+    def __init__(
+        self,
+        context: TransferContext,
+        source_owner: str,
+        target_owner: str,
+        project_mapping: ProjectMapping,
+    ) -> None:
+        self.context = context
+        self.source_owner = source_owner
+        self.target_owner = target_owner
+        self.project_mapping = project_mapping
+        self.source_settings = read_settings(context.source_home / SETTINGS_DATABASE)
+        self.target_settings = read_settings(context.target_home / SETTINGS_DATABASE)
+        self.changes: dict[tuple[str, str], object] = {}
+
+    def target_value(self, scope: str, key: str) -> object:
+        if (scope, key) in self.changes:
+            return self.changes[(scope, key)]
+        raw_value = self.target_settings.get((scope, key))
+        return None if raw_value is None else json.loads(raw_value)
+
+    def set_value(self, scope: str, key: str, value: object) -> None:
+        current_value = self.target_value(scope, key)
+        if value == current_value:
+            return
+        if current_value is None and value in ({}, []):
+            return
+        self.changes[(scope, key)] = value
+
+    def map_scope(self, scope: str) -> str | None:
+        if scope in TRANSFERRED_SCOPES:
+            return scope
+        if scope == f"{OWNER_SCOPE_PREFIX}{self.source_owner}":
+            return f"{OWNER_SCOPE_PREFIX}{self.target_owner}"
+        return None
+
+    def map_legacy_project(self, legacy_project_id: str) -> str:
+        return self.project_mapping.legacy.get(legacy_project_id, legacy_project_id)
+
+    def build_legacy_project_mapping(self) -> None:
+        source_projects = self.source_value("global", "local-projects") or {}
+        target_projects = self.target_value("global", "local-projects") or {}
+        target_project_by_roots = {
+            tuple(project.get("rootPaths", [])): legacy_project_id
+            for legacy_project_id, project in target_projects.items()
+        }
+        for legacy_project_id, project in source_projects.items():
+            roots = tuple(project.get("rootPaths", []))
+            self.project_mapping.root_paths.update(roots)
+            self.project_mapping.legacy[legacy_project_id] = target_project_by_roots.get(roots, legacy_project_id)
+
+    def source_value(self, scope: str, key: str) -> object:
+        raw_value = self.source_settings.get((scope, key))
+        return None if raw_value is None else json.loads(raw_value)
+
+    def merge_dictionary(self, scope: str, key: str, source_value: dict, map_key: Callable[[str], str] = str) -> None:
+        target_value = self.target_value(scope, key) or {}
+        merged_value = {map_key(entry_key): entry_value for entry_key, entry_value in source_value.items()}
+        merged_value.update(target_value)
+        self.set_value(scope, key, merged_value)
+
+    def merge_list(self, scope: str, key: str, source_value: list, map_item: Callable[[str], str] = str) -> None:
+        merged_value = list(self.target_value(scope, key) or [])
+        for item in source_value:
+            mapped_item = map_item(item)
+            if mapped_item not in merged_value:
+                merged_value.append(mapped_item)
+        self.set_value(scope, key, merged_value)
+
+    def merge_prompt_history(self, scope: str, key: str, source_value: dict) -> None:
+        target_value = dict(self.target_value(scope, key) or {})
+        for history_key, entries in source_value.items():
+            if history_key == "global":
+                continue
+            target_value.setdefault(history_key, entries)
+        target_global = target_value.get("global", [])
+        target_markdown = {entry.get("markdown") for entry in target_global}
+        source_global = [entry for entry in source_value.get("global", []) if entry.get("markdown") not in target_markdown]
+        target_value["global"] = source_global + target_global
+        self.set_value(scope, key, target_value)
+
+    def merge_thread_project_assignments(self, scope: str, key: str, source_value: dict) -> None:
+        mapped_value = {}
+        for thread_id, assignment in source_value.items():
+            mapped_assignment = dict(assignment)
+            if mapped_assignment.get("projectKind") == "local" and "projectId" in mapped_assignment:
+                mapped_assignment["projectId"] = self.map_legacy_project(mapped_assignment["projectId"])
+            mapped_value[thread_id] = mapped_assignment
+        self.merge_dictionary(scope, key, mapped_value)
+
+    def merge_local_projects(self, scope: str, key: str, source_value: dict) -> None:
+        target_value = dict(self.target_value(scope, key) or {})
+        for legacy_project_id, project in source_value.items():
+            if self.map_legacy_project(legacy_project_id) in target_value:
+                continue
+            target_value[legacy_project_id] = project
+        self.set_value(scope, key, target_value)
+
+    def merge_app_server_projects(self, scope: str, key: str, source_value: dict) -> None:
+        source_projects = {}
+        for host_key, projects in source_value.items():
+            host_path = host_key.removeprefix("local:")
+            if host_key.startswith("local:") and Path(host_path).resolve() == self.context.source_home.resolve():
+                source_projects = projects
+        target_value = dict(self.target_value(scope, key) or {})
+        target_host_key = f"local:{self.context.target_home}"
+        target_projects = dict(target_value.get(target_host_key, {}))
+        for legacy_project_id, app_server_project_id in source_projects.items():
+            target_projects.setdefault(
+                self.map_legacy_project(legacy_project_id),
+                self.project_mapping.app_server.get(app_server_project_id, app_server_project_id),
+            )
+        if not target_projects:
+            return
+        target_value[target_host_key] = target_projects
+        self.set_value(scope, key, target_value)
+
+    def merge_setting(self, source_scope: str, key: str, source_value: object) -> None:
+        scope = self.map_scope(source_scope)
+        if scope is None:
+            return
+        if key in DICTIONARY_SETTINGS:
+            self.merge_dictionary(scope, key, source_value)
+            return
+        if key in LIST_SETTINGS:
+            self.merge_list(scope, key, source_value)
+            return
+        if key == "prompt-history":
+            self.merge_prompt_history(scope, key, source_value)
+            return
+        if key == "thread-project-assignments":
+            self.merge_thread_project_assignments(scope, key, source_value)
+            return
+        if key == "local-projects":
+            self.merge_local_projects(scope, key, source_value)
+            return
+        if key == "project-appearances":
+            self.merge_dictionary(scope, key, source_value, self.map_legacy_project)
+            return
+        if key == "project-order":
+            self.merge_list(scope, key, source_value, self.map_legacy_project)
+            return
+        if key == "unified-sidebar-project-order-v1":
+            self.merge_list(scope, key, source_value, self.map_unified_project_order_item)
+            return
+        if key == APP_SERVER_PROJECT_SETTING:
+            self.merge_app_server_projects(scope, key, source_value)
+            return
+        if key.startswith(COPIED_IF_MISSING_SETTING_PREFIXES):
+            self.copy_if_missing(scope, key, source_value)
+            return
+        if key.startswith(PROJECT_EXPANDED_SETTING_PREFIX):
+            legacy_project_id = key.removeprefix(PROJECT_EXPANDED_SETTING_PREFIX)
+            mapped_key = f"{PROJECT_EXPANDED_SETTING_PREFIX}{self.map_legacy_project(legacy_project_id)}"
+            self.copy_if_missing(scope, mapped_key, source_value)
+            return
+        owner_value_name = self.owner_value_name(key)
+        if owner_value_name in OWNER_VALUE_DICTIONARY_SETTINGS:
+            self.merge_dictionary(scope, f"{OWNER_VALUE_PREFIX}{owner_value_name}:{self.target_owner}", source_value)
+
+    def owner_value_name(self, key: str) -> str | None:
+        owner_suffix = f":{self.source_owner}"
+        if not (key.startswith(OWNER_VALUE_PREFIX) and key.endswith(owner_suffix)):
+            return None
+        return key.removeprefix(OWNER_VALUE_PREFIX).removesuffix(owner_suffix)
+
+    def map_unified_project_order_item(self, item: str) -> str:
+        if not item.startswith(UNIFIED_PROJECT_ORDER_PREFIX):
+            return item
+        return f"{UNIFIED_PROJECT_ORDER_PREFIX}{self.map_legacy_project(item.removeprefix(UNIFIED_PROJECT_ORDER_PREFIX))}"
+
+    def copy_if_missing(self, scope: str, key: str, source_value: object) -> None:
+        if self.target_value(scope, key) is not None:
+            return
+        self.set_value(scope, key, source_value)
+
+    def merge(self) -> None:
+        self.build_legacy_project_mapping()
+        for (source_scope, key), raw_value in sorted(self.source_settings.items()):
+            try:
+                source_value = json.loads(raw_value)
+            except json.JSONDecodeError:
+                continue
+            self.merge_setting(source_scope, key, source_value)
+
+    def write(self) -> None:
+        for (scope, key), value in sorted(self.changes.items()):
+            previous_value = self.target_value_before_merge(scope, key)
+            description = "new" if previous_value is None else "merged"
+            if isinstance(value, (dict, list)):
+                previous_size = len(previous_value) if isinstance(previous_value, (dict, list)) else 0
+                description = f"{description}, {previous_size} -> {len(value)} entries"
+            self.context.log(f"settings [{scope.split(':')[0]}] {key}: {description}")
+        if not self.context.apply or not self.changes:
+            return
+        target_path = self.context.target_home / SETTINGS_DATABASE
+        with contextlib.closing(sqlite3.connect(target_path)) as connection:
+            connection.executemany(
+                "INSERT INTO settings (scope, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value",
+                [
+                    (scope, key, json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+                    for (scope, key), value in self.changes.items()
+                ],
+            )
+            connection.commit()
+
+    def target_value_before_merge(self, scope: str, key: str) -> object:
+        raw_value = self.target_settings.get((scope, key))
+        return None if raw_value is None else json.loads(raw_value)
+
+
+def toml_literal(value: object) -> str | None:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    return None
+
+
+def merge_config(context: TransferContext, relevant_paths: set[str]) -> None:
+    source_path = context.source_home / "config.toml"
+    target_path = context.target_home / "config.toml"
+    if not source_path.exists():
+        return
+    source_projects = tomllib.loads(source_path.read_text()).get("projects", {})
+    target_text = target_path.read_text() if target_path.exists() else ""
+    target_projects = tomllib.loads(target_text).get("projects", {})
+    blocks = []
+    for project_path, project_settings in source_projects.items():
+        if project_path not in relevant_paths or project_path in target_projects:
+            continue
+        lines = [f"[projects.{json.dumps(project_path, ensure_ascii=False)}]"]
+        for setting_key, setting_value in project_settings.items():
+            literal = toml_literal(setting_value)
+            if literal is None:
+                print(f"WARNING: skipped non-scalar config value projects.{project_path}.{setting_key}")
+                continue
+            toml_key = setting_key if BARE_TOML_KEY.fullmatch(setting_key) else json.dumps(setting_key)
+            lines.append(f"{toml_key} = {literal}")
+        blocks.append("\n".join(lines))
+        context.log(f"config.toml: add [projects.{json.dumps(project_path)}] {dict(project_settings)}")
+    if not blocks:
+        context.log("config.toml: no project trust entries to add")
+        return
+    separator = "" if not target_text or target_text.endswith("\n") else "\n"
+    merged_text = f"{target_text}{separator}\n" + "\n\n".join(blocks) + "\n"
+    tomllib.loads(merged_text)
+    if context.apply:
+        target_path.write_text(merged_text)
+
+
+def merge_session_index(context: TransferContext, source_thread_ids: set[str]) -> None:
+    source_path = context.source_home / "session_index.jsonl"
+    target_path = context.target_home / "session_index.jsonl"
+    if not source_path.exists():
+        return
+    target_lines = target_path.read_text().splitlines() if target_path.exists() else []
+    target_ids = {json.loads(line)["id"] for line in target_lines if line.strip()}
+    appended_lines = []
+    for line in source_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        thread_id = json.loads(line).get("id")
+        if thread_id in source_thread_ids and thread_id not in target_ids:
+            appended_lines.append(line)
+    context.log(f"session_index.jsonl: +{len(appended_lines)} lines")
+    if not context.apply or not appended_lines:
+        return
+    existing_text = target_path.read_text() if target_path.exists() else ""
+    separator = "" if not existing_text or existing_text.endswith("\n") else "\n"
+    target_path.write_text(f"{existing_text}{separator}" + "\n".join(appended_lines) + "\n")
+
+
+def verify(context: TransferContext, transferred_threads: list[dict[str, object]]) -> None:
+    problems = []
+    with contextlib.closing(sqlite3.connect(read_only_uri(context.target_home / STATE_DATABASE), uri=True)) as connection:
+        for thread in transferred_threads:
+            row = connection.execute("SELECT rollout_path FROM threads WHERE id = ?", (thread["id"],)).fetchone()
+            if row is None:
+                problems.append(f"thread {thread['id']} missing from target")
+                continue
+            rollout_path = Path(row[0])
+            if not rollout_path.is_relative_to(context.target_home) or not rollout_path.is_file():
+                problems.append(f"thread {thread['id']} rollout path invalid: {rollout_path}")
+                continue
+            with rollout_path.open() as rollout_file:
+                if str(thread["id"]) not in rollout_file.readline():
+                    problems.append(f"thread {thread['id']} rollout does not start with its session metadata")
+    for relative_path in BACKED_UP_DATABASES:
+        database_path = context.target_home / relative_path
+        if not database_path.exists():
+            continue
+        with contextlib.closing(sqlite3.connect(read_only_uri(database_path), uri=True)) as connection:
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            problems.append(f"{relative_path} integrity_check: {integrity}")
+    if problems:
+        raise TransferError("verification failed:\n  " + "\n  ".join(problems))
+    print(f"Verified {len(transferred_threads)} threads and database integrity in {context.target_home}")
+
+
+def transfer(context: TransferContext) -> None:
+    ensure_app_closed(strict=context.apply)
+    validate_homes(context)
+    source_owner, target_owner = read_settings_owners(context)
+    source_threads = read_source_threads(context)
+    target_thread_ids = read_target_thread_ids(context)
+    transferred_threads = [thread for thread in source_threads if thread["id"] not in target_thread_ids]
+    transferred_thread_ids = [str(thread["id"]) for thread in transferred_threads]
+    context.log(
+        f"{len(source_threads)} source threads, {len(source_threads) - len(transferred_threads)} already in target, "
+        f"{len(transferred_threads)} to transfer"
+    )
+    for thread in transferred_threads:
+        archived = " (archived)" if thread["archived"] else ""
+        label = thread["name"] or thread["title"] or ""
+        context.log(f"  {thread['id']}  {label!s:.60}{archived}")
+    check_rollouts(context, transferred_threads)
+    if context.apply:
+        create_backup(context)
+    try:
+        for directory_name in (*ROLLOUT_DIRECTORIES, *THREAD_ASSET_DIRECTORIES):
+            merge_directory_tree(context, directory_name)
+        project_mapping = merge_state_database(context, transferred_thread_ids)
+        for file_name in (HISTORY_DATABASE, *AUXILIARY_THREAD_DATABASES):
+            merge_thread_database(context, file_name, transferred_thread_ids)
+        merge_catalog(context, transferred_thread_ids, project_mapping)
+        settings_merger = SettingsMerger(context, source_owner, target_owner, project_mapping)
+        settings_merger.merge()
+        settings_merger.write()
+        relevant_paths = project_mapping.root_paths | {str(thread["cwd"]) for thread in transferred_threads}
+        merge_config(context, relevant_paths)
+        merge_session_index(context, {str(thread["id"]) for thread in source_threads})
+    finally:
+        write_manifest(context)
+    if not context.apply:
+        print("Dry run complete. Re-run with --apply to write.")
+        return
+    verify(context, transferred_threads)
+    print(f"Restore with: {Path(sys.argv[0]).name} --target {context.target_home} --restore {context.backup_directory}")
+
+
+def remove_database_files(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+
+def restore(backup_directory: Path, target_home: Path) -> None:
+    ensure_app_closed(strict=True)
+    manifest = json.loads((backup_directory / "manifest.json").read_text())
+    if Path(manifest["target_home"]) != target_home:
+        raise TransferError(f"backup belongs to {manifest['target_home']}, not {target_home}")
+    for relative_path in manifest["created_files"]:
+        (target_home / relative_path).unlink(missing_ok=True)
+    for relative_path in sorted(manifest["created_directories"], key=len, reverse=True):
+        with contextlib.suppress(OSError):
+            (target_home / relative_path).rmdir()
+    for relative_path in manifest["absent_files"]:
+        remove_database_files(target_home / relative_path)
+    for relative_path in manifest["backed_up_files"]:
+        target_path = target_home / relative_path
+        if relative_path in BACKED_UP_DATABASES:
+            remove_database_files(target_path)
+        shutil.copy2(backup_directory / relative_path, target_path)
+    print(f"Restored {target_home} from {backup_directory}")
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", type=Path, help="CODEX_HOME to copy threads from")
+    parser.add_argument("--target", type=Path, required=True, help="CODEX_HOME to copy threads into")
+    parser.add_argument("--apply", action="store_true", help="write changes (default is a dry run)")
+    parser.add_argument("--restore", type=Path, metavar="BACKUP_DIRECTORY", help="undo a previous --apply run")
+    arguments = parser.parse_args()
+    if arguments.restore is None and arguments.source is None:
+        parser.error("--source is required unless --restore is given")
+    return arguments
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    target_home = arguments.target.expanduser().absolute()
+    try:
+        if arguments.restore is not None:
+            restore(arguments.restore.expanduser().absolute(), target_home)
+            return 0
+        context = TransferContext(
+            source_home=arguments.source.expanduser().absolute(),
+            target_home=target_home,
+            apply=arguments.apply,
+        )
+        transfer(context)
+    except TransferError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
