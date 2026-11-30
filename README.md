@@ -42,9 +42,9 @@ python3 transfer_codex_sessions.py --source ~/.codex --target ~/.chatgpt-2 --pin
 python3 transfer_codex_sessions.py --source ~/.codex --target ~/.chatgpt-2 --pinned-only --apply
 ```
 
-`--pinned-only` copies the pinned threads and the subagent threads they spawned, plus only their files, projects and settings. Global prompt history and ambient suggestions are left out. A pinned thread that is already in the target is skipped, so its pin state there does not change.
+`--pinned-only` copies the pinned threads and the subagent threads they spawned, plus only their files, projects and settings. This includes earlier rollout files referenced by paginated history, such as history before a revert or fork, without importing extra thread rows. Global prompt history and ambient suggestions are left out.
 
-The source home is only read, never modified. You can run the script again safely: threads that are already in the target are skipped.
+The source home is only read, never modified. You can run the script again safely: existing thread rows and pin states are kept. A pinned-only rerun also restores any missing referenced rollout files available in the source.
 
 ## What gets transferred
 
@@ -74,10 +74,12 @@ The source home is only read, never modified. You can run the script again safel
   - the target has every schema migration the source has
   - target tables contain every source column
   - no rollout file in the target conflicts with one being copied
+  - a pinned-only transfer can locate all referenced history rollouts in either home
   - foreign keys stay valid
 - **Post-transfer verification**:
   - every thread exists in the target and points to a rollout file inside the target home
   - each rollout starts with that thread's metadata
+  - all referenced rollouts for the pinned-only selection can be located in the target
   - `PRAGMA integrity_check` passes for every database
 
 ## Caveats

@@ -28,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -81,6 +81,11 @@ PROJECT_EXPANDED_SETTING_PREFIX = "sidebar-project-expanded-v1-codex:"
 UNIFIED_PROJECT_ORDER_PREFIX = "codex:project:"
 APP_SERVER_PROJECT_SETTING = "app-server-project-id-by-legacy-project-id-by-host"
 COMPRESSED_ROLLOUT_SUFFIX = ".zst"
+ROLLOUT_IDENTIFIER = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+ROLLOUT_FILE_NAME = re.compile(
+    rf"rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-"
+    rf"(?P<thread_id>{ROLLOUT_IDENTIFIER})(?:_(?P<rollout_id>{ROLLOUT_IDENTIFIER}))?\.jsonl(?:\.zst)?"
+)
 PINNED_SECTION_NAME = "Pinned"
 ATTACHMENT_REFERENCE = re.compile(rb"attachments/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 BARE_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -278,9 +283,9 @@ def read_source_threads(context: TransferContext) -> list[dict[str, object]]:
     return [dict(row) for row in rows]
 
 
-def read_target_thread_ids(context: TransferContext) -> set[str]:
+def read_target_rollout_paths(context: TransferContext) -> dict[str, Path]:
     with contextlib.closing(sqlite3.connect(read_only_uri(context.target_home / STATE_DATABASE), uri=True)) as connection:
-        return {row[0] for row in connection.execute("SELECT id FROM threads")}
+        return {thread_id: Path(path) for thread_id, path in connection.execute("SELECT id, rollout_path FROM threads")}
 
 
 def find_rollout(rollout_path: Path) -> Path | None:
@@ -376,19 +381,86 @@ def read_rollout_bytes(path: Path) -> bytes:
         return subprocess.run([zstd_command, "-dc", str(path)], capture_output=True, check=True).stdout
 
 
-def selected_file_filter(
-    context: TransferContext, transferred_threads: list[dict[str, object]]
-) -> Callable[[Path], bool] | None:
-    """Limit copied files to the selection. None means copy everything."""
-    selection = context.selection
-    if selection is None:
+def index_rollouts(homes: tuple[Path, ...]) -> dict[str, Path]:
+    rollouts = {}
+    for home in homes:
+        for directory in ROLLOUT_DIRECTORIES:
+            for path in sorted((home / directory).rglob("rollout-*.jsonl*"), reverse=True):
+                match = ROLLOUT_FILE_NAME.fullmatch(path.name)
+                if match is None or path.is_symlink() or not path.is_file():
+                    continue
+                if path.suffix == COMPRESSED_ROLLOUT_SUFFIX:
+                    plain_path = path.with_suffix("")
+                    if plain_path.is_file() and not plain_path.is_symlink():
+                        path = plain_path
+                rollout_id = match["rollout_id"] or match["thread_id"]
+                rollouts.setdefault(rollout_id.lower(), path)
+    return rollouts
+
+
+def read_base_rollout_id(path: Path) -> str | None:
+    if path.suffix == COMPRESSED_ROLLOUT_SUFFIX:
+        first_line = read_rollout_bytes(path).partition(b"\n")[0]
+    else:
+        with path.open("rb") as rollout_file:
+            first_line = rollout_file.readline()
+    try:
+        metadata = json.loads(first_line)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise TransferError(f"invalid session metadata in {path}: {error}") from error
+    if not isinstance(metadata, dict) or metadata.get("type") != "session_meta":
+        raise TransferError(f"missing session metadata in {path}")
+    payload = metadata.get("payload")
+    if not isinstance(payload, dict):
+        raise TransferError(f"invalid session metadata payload in {path}")
+    base = payload.get("history_base")
+    if base is None:
         return None
-    rollouts = set()
+    # history_base.thread_id identifies an immutable rollout, not the thread's current rollout.
+    rollout_id = base.get("thread_id") if isinstance(base, dict) else None
+    if not isinstance(rollout_id, str) or re.fullmatch(ROLLOUT_IDENTIFIER, rollout_id) is None:
+        raise TransferError(f"invalid history_base rollout ID in {path}")
+    return rollout_id.lower()
+
+
+def collect_rollout_lineage(recorded_paths: Iterable[Path], homes: tuple[Path, ...]) -> set[Path]:
+    collected = set()
+    rollout_index = None
+    for recorded_path in recorded_paths:
+        path = find_rollout(recorded_path)
+        lineage = set()
+        while path is not None and path not in collected:
+            if path in lineage:
+                raise TransferError(f"cycle in paginated history lineage at {path}")
+            lineage.add(path)
+            base_rollout_id = read_base_rollout_id(path)
+            if base_rollout_id is None:
+                break
+            if rollout_index is None:
+                rollout_index = index_rollouts(homes)
+            base_path = rollout_index.get(base_rollout_id)
+            if base_path is None:
+                raise TransferError(f"missing source rollout {base_rollout_id} referenced by {path}")
+            path = base_path
+        collected.update(lineage)
+    return collected
+
+
+def selected_file_filter(
+    context: TransferContext, selection: Selection, recorded_paths: Iterable[Path]
+) -> Callable[[Path], bool]:
+    available_rollouts = collect_rollout_lineage(recorded_paths, (context.target_home, context.source_home))
+    source_roots = (context.source_home, context.source_home.resolve())
+    rollouts = {
+        rebase_into_target(context, str(path)).relative_to(context.target_home)
+        for path in available_rollouts
+        if any(path.is_relative_to(root) for root in source_roots)
+    }
     attachment_ids = set()
-    for thread in transferred_threads:
-        rollout = find_rollout(Path(str(thread["rollout_path"])))
-        rollouts.add(rebase_into_target(context, str(rollout)).relative_to(context.target_home))
-        attachment_ids.update(match.decode() for match in ATTACHMENT_REFERENCE.findall(read_rollout_bytes(rollout)))
+    for rollout in rollouts:
+        attachment_ids.update(
+            match.decode() for match in ATTACHMENT_REFERENCE.findall(read_rollout_bytes(context.source_home / rollout))
+        )
 
     def include(relative_path: Path) -> bool:
         top_directory = relative_path.parts[0]
@@ -1011,6 +1083,12 @@ def verify(context: TransferContext, transferred_threads: list[dict[str, object]
             with rollout_path.open() as rollout_file:
                 if str(thread["id"]) not in rollout_file.readline():
                     problems.append(f"thread {thread['id']} rollout does not start with its session metadata")
+    if context.selection is not None:
+        target_rollout_paths = read_target_rollout_paths(context)
+        collect_rollout_lineage(
+            (path for thread_id, path in target_rollout_paths.items() if thread_id in context.selection.thread_ids),
+            (context.target_home,),
+        )
     for relative_path in BACKED_UP_DATABASES:
         database_path = context.target_home / relative_path
         if not database_path.exists():
@@ -1029,7 +1107,7 @@ def transfer(context: TransferContext) -> None:
     validate_homes(context)
     source_owner, target_owner = read_settings_owners(context)
     source_threads = read_source_threads(context)
-    target_thread_ids = read_target_thread_ids(context)
+    target_rollout_paths = read_target_rollout_paths(context)
     wanted_threads = source_threads
     if context.pinned_only:
         pinned_ids = read_pinned_thread_ids(context) & {str(thread["id"]) for thread in source_threads}
@@ -1039,9 +1117,9 @@ def transfer(context: TransferContext) -> None:
         wanted_threads = [thread for thread in source_threads if thread["id"] in selected_ids]
         context.log(f"pinned only: {len(pinned_ids)} pinned threads, {len(wanted_threads) - len(pinned_ids)} spawned by them")
         for thread in wanted_threads:
-            if thread["id"] in pinned_ids and thread["id"] in target_thread_ids:
+            if thread["id"] in pinned_ids and thread["id"] in target_rollout_paths:
                 context.log(f"  {thread['id']} is already in the target, its pin state there is left as is")
-    new_threads = [thread for thread in wanted_threads if thread["id"] not in target_thread_ids]
+    new_threads = [thread for thread in wanted_threads if thread["id"] not in target_rollout_paths]
     transferred_threads = check_rollouts(context, new_threads)
     transferred_thread_ids = [str(thread["id"]) for thread in transferred_threads]
     skipped_ids = {str(thread["id"]) for thread in new_threads} - set(transferred_thread_ids)
@@ -1056,7 +1134,12 @@ def transfer(context: TransferContext) -> None:
         archived = " (archived)" if thread["archived"] else ""
         label = thread["name"] or thread["title"] or ""
         context.log(f"  {thread['id']}  {label!s:.60}{archived}")
-    include_file = selected_file_filter(context, transferred_threads)
+    include_file = None
+    if context.selection is not None:
+        recorded_paths = (
+            target_rollout_paths.get(str(thread["id"]), Path(str(thread["rollout_path"]))) for thread in available_threads
+        )
+        include_file = selected_file_filter(context, context.selection, recorded_paths)
     if context.apply:
         create_backup(context)
     try:
