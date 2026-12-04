@@ -86,6 +86,17 @@ ROLLOUT_FILE_NAME = re.compile(
     rf"rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-"
     rf"(?P<thread_id>{ROLLOUT_IDENTIFIER})(?:_(?P<rollout_id>{ROLLOUT_IDENTIFIER}))?\.jsonl(?:\.zst)?"
 )
+REPLACED_BACKUP_DIRECTORY = "replaced"
+# On an update the target keeps its own placement of the thread; everything else comes from the source.
+TARGET_OWNED_THREAD_COLUMNS = (
+    "is_pinned",
+    "thread_section_id",
+    "section_position",
+    "section_entered_at_ms",
+    "project_id",
+)
+# Per-thread settings where the source's entry replaces the target's for an updated thread.
+SOURCE_WINS_FOR_UPDATED_SETTINGS = frozenset({"thread-descriptions-v1", "thread-user-activity-times-v1"})
 PINNED_SECTION_NAME = "Pinned"
 ATTACHMENT_REFERENCE = re.compile(rb"attachments/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 BARE_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -119,6 +130,11 @@ class TransferContext:
     created_directories: list[str] = field(default_factory=list)
     backed_up_files: list[str] = field(default_factory=list)
     absent_files: list[str] = field(default_factory=list)
+    # Threads already in the target whose source history extends the target's: their rollouts get replaced.
+    updated_thread_ids: set[str] = field(default_factory=set)
+    # Target rollout files overwritten or removed by an update, saved under REPLACED_BACKUP_DIRECTORY.
+    replaced_files: list[str] = field(default_factory=list)
+    replaced_paths: set[Path] = field(default_factory=set)
 
     def log(self, message: str) -> None:
         prefix = "" if self.apply else "[dry-run] "
@@ -186,12 +202,12 @@ def open_merge_connection(target_path: Path, source_path: Path) -> sqlite3.Conne
     return connection
 
 
-def load_transfer_thread_ids(connection: sqlite3.Connection, thread_ids: list[str]) -> None:
-    connection.execute("CREATE TEMP TABLE IF NOT EXISTS transfer_thread_ids (id TEXT PRIMARY KEY)")
-    connection.execute("DELETE FROM temp.transfer_thread_ids")
-    connection.executemany(
-        "INSERT INTO temp.transfer_thread_ids (id) VALUES (?)", [(thread_id,) for thread_id in thread_ids]
-    )
+def load_transfer_thread_ids(
+    connection: sqlite3.Connection, thread_ids: Iterable[str], table: str = "transfer_thread_ids"
+) -> None:
+    connection.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY)")
+    connection.execute(f"DELETE FROM temp.{table}")
+    connection.executemany(f"INSERT INTO temp.{table} (id) VALUES (?)", [(thread_id,) for thread_id in thread_ids])
 
 
 def count_foreign_key_violations(connection: sqlite3.Connection) -> int:
@@ -237,12 +253,13 @@ def copy_thread_rows(connection: sqlite3.Connection, table: str, thread_column: 
     return cursor.rowcount
 
 
-def insert_row(connection: sqlite3.Connection, table: str, row: dict[str, object]) -> int:
+def insert_row(connection: sqlite3.Connection, table: str, row: dict[str, object], replace: bool = False) -> int:
     columns = list(row)
     column_list = ", ".join(quote_identifier(column) for column in columns)
     placeholders = ", ".join("?" for _ in columns)
+    conflict_action = "REPLACE" if replace else "IGNORE"
     cursor = connection.execute(
-        f"INSERT OR IGNORE INTO main.{quote_identifier(table)} ({column_list}) VALUES ({placeholders})",
+        f"INSERT OR {conflict_action} INTO main.{quote_identifier(table)} ({column_list}) VALUES ({placeholders})",
         [row[column] for column in columns],
     )
     return cursor.rowcount
@@ -316,6 +333,75 @@ def check_rollouts(context: TransferContext, transferred_threads: list[dict[str,
             raise TransferError(f"target already has a different file at {target_rollout}")
         available_threads.append(thread)
     return available_threads
+
+
+def compare_rollouts(source_rollout: Path, target_rollout: Path) -> str:
+    """How the two copies of one thread's history relate: same, source_ahead, target_ahead or diverged."""
+    if source_rollout.suffix == target_rollout.suffix and filecmp.cmp(source_rollout, target_rollout, shallow=False):
+        return "same"
+    source_bytes = read_rollout_bytes(source_rollout)
+    target_bytes = read_rollout_bytes(target_rollout)
+    if source_bytes == target_bytes:
+        return "same"
+    if source_bytes.startswith(target_bytes):
+        return "source_ahead"
+    if target_bytes.startswith(source_bytes):
+        return "target_ahead"
+    return "diverged"
+
+
+def classify_existing_threads(
+    context: TransferContext, existing_threads: list[dict[str, object]], target_rollout_paths: dict[str, Path]
+) -> dict[str, list[dict[str, object]]]:
+    """Sort threads that are already in the target by how their history compares with the source's."""
+    groups: dict[str, list[dict[str, object]]] = {
+        "same": [],
+        "source_ahead": [],
+        "target_ahead": [],
+        "diverged": [],
+        "source_missing": [],
+    }
+    for thread in existing_threads:
+        source_rollout = find_rollout(Path(str(thread["rollout_path"])))
+        if source_rollout is None:
+            groups["source_missing"].append(thread)
+            continue
+        target_rollout = find_rollout(target_rollout_paths[str(thread["id"])])
+        if target_rollout is None:
+            # The target row exists but its rollout file is gone: the source copy repairs it.
+            groups["source_ahead"].append(thread)
+            continue
+        groups[compare_rollouts(source_rollout, target_rollout)].append(thread)
+    return groups
+
+
+def back_up_replaced_file(context: TransferContext, target_path: Path) -> None:
+    relative_path = context.relative_to_target(target_path)
+    assert context.backup_directory is not None
+    backup_path = context.backup_directory / REPLACED_BACKUP_DIRECTORY / relative_path
+    backup_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(target_path, backup_path)
+    context.replaced_files.append(relative_path)
+    write_manifest(context)
+
+
+def replace_rollouts(context: TransferContext, updated_threads: list[dict[str, object]]) -> None:
+    """Overwrite the target rollout of each updated thread with the source rollout that extends it."""
+    for thread in updated_threads:
+        source_rollout = find_rollout(Path(str(thread["rollout_path"])))
+        assert source_rollout is not None
+        target_rollout = rebase_into_target(context, str(source_rollout))
+        context.replaced_paths.add(target_rollout.relative_to(context.target_home))
+        existing_variants = [path for path in (target_rollout, other_rollout_variant(target_rollout)) if path.exists()]
+        if context.apply:
+            for existing_path in existing_variants:
+                back_up_replaced_file(context, existing_path)
+                existing_path.unlink()
+            create_directories(context, target_rollout.parent)
+            shutil.copy2(source_rollout, target_rollout)
+            if target_rollout not in existing_variants:
+                context.created_files.append(context.relative_to_target(target_rollout))
+        context.log(f"rollout updated: {context.relative_to_target(target_rollout)}")
 
 
 def read_pinned_thread_ids(context: TransferContext) -> set[str]:
@@ -535,6 +621,7 @@ def write_manifest(context: TransferContext) -> None:
         "absent_files": context.absent_files,
         "created_files": context.created_files,
         "created_directories": context.created_directories,
+        "replaced_files": context.replaced_files,
     }
     (context.backup_directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
@@ -567,6 +654,8 @@ def merge_directory_tree(
                 create_directories(context, target_path)
             continue
         if include is not None and not include(relative_path):
+            continue
+        if relative_path in context.replaced_paths:
             continue
         if target_path.exists():
             if not filecmp.cmp(source_path, target_path, shallow=False):
@@ -629,6 +718,23 @@ def merge_projects(connection: sqlite3.Connection, context: TransferContext) -> 
     return project_mapping
 
 
+def update_thread_row(connection: sqlite3.Connection, thread: dict[str, object]) -> int:
+    """Overwrite an existing target thread row with the source's, keeping the target's own placement."""
+    target_row = connection.execute("SELECT * FROM main.threads WHERE id = ?", (thread["id"],)).fetchone()
+    if target_row is None:
+        return 0
+    for column in TARGET_OWNED_THREAD_COLUMNS:
+        if column in target_row.keys() and (column != "project_id" or target_row[column] is not None):
+            thread[column] = target_row[column]
+    changed_columns = [column for column in thread if column != "id"]
+    assignments = ", ".join(f"{quote_identifier(column)} = ?" for column in changed_columns)
+    connection.execute(
+        f"UPDATE main.threads SET {assignments} WHERE id = ?",
+        [thread[column] for column in changed_columns] + [thread["id"]],
+    )
+    return 1
+
+
 def merge_state_database(context: TransferContext, thread_ids: list[str]) -> ProjectMapping:
     connection = open_merge_connection(context.target_home / STATE_DATABASE, context.source_home / STATE_DATABASE)
     with contextlib.closing(connection):
@@ -642,11 +748,15 @@ def merge_state_database(context: TransferContext, thread_ids: list[str]) -> Pro
                 ensure_columns_compatible(connection, "threads", list(threads[0].keys()))
             copied_sections = 0
             copied_threads = 0
+            updated_threads = 0
             for thread_row in threads:
                 thread = dict(thread_row)
                 thread["rollout_path"] = str(rebase_into_target(context, str(thread["rollout_path"])))
                 if thread["project_id"] is not None:
                     thread["project_id"] = project_mapping.app_server.get(thread["project_id"], thread["project_id"])
+                if thread["id"] in context.updated_thread_ids:
+                    updated_threads += update_thread_row(connection, thread)
+                    continue
                 if thread["thread_section_id"] is not None:
                     section = connection.execute(
                         "SELECT * FROM source.thread_sections WHERE id = ?", (thread["thread_section_id"],)
@@ -654,7 +764,9 @@ def merge_state_database(context: TransferContext, thread_ids: list[str]) -> Pro
                     if section is not None:
                         copied_sections += insert_row(connection, "thread_sections", dict(section))
                 copied_threads += insert_row(connection, "threads", thread)
-            context.log(f"{STATE_DATABASE}: threads +{copied_threads}, thread_sections +{copied_sections}")
+            context.log(
+                f"{STATE_DATABASE}: threads +{copied_threads} ~{updated_threads}, thread_sections +{copied_sections}"
+            )
             for table, thread_column in STATE_THREAD_TABLES:
                 copied_rows = copy_thread_rows(connection, table, thread_column)
                 if copied_rows:
@@ -705,10 +817,23 @@ def merge_thread_database(context: TransferContext, file_name: str, thread_ids: 
     connection = open_merge_connection(target_path, source_path)
     with contextlib.closing(connection):
         load_transfer_thread_ids(connection, thread_ids)
+        # The thread history projection is tied to byte offsets in the rollout, so an updated thread's rows
+        # must be replaced together with its rollout. The other databases only get missing rows.
+        replaced_ids = context.updated_thread_ids if file_name == HISTORY_DATABASE else set()
+        load_transfer_thread_ids(connection, replaced_ids, "replaced_thread_ids")
         with merge_transaction(connection, context):
+            deleted_rows = {}
+            for table in thread_tables(connection, "main"):
+                if replaced_ids:
+                    cursor = connection.execute(
+                        f"DELETE FROM main.{quote_identifier(table)} "
+                        "WHERE thread_id IN (SELECT id FROM temp.replaced_thread_ids)"
+                    )
+                    deleted_rows[table] = cursor.rowcount
             for table in thread_tables(connection, "source"):
                 copied_rows = copy_thread_rows(connection, table, "thread_id")
-                context.log(f"{file_name}: {table} +{copied_rows}")
+                deleted = f" -{deleted_rows[table]}" if deleted_rows.get(table) else ""
+                context.log(f"{file_name}: {table} +{copied_rows}{deleted}")
 
 
 def merge_catalog(context: TransferContext, thread_ids: list[str], project_mapping: ProjectMapping) -> None:
@@ -744,7 +869,15 @@ def merge_catalog(context: TransferContext, thread_ids: list[str], project_mappi
                         catalog_entry["project_id"] = project_mapping.app_server.get(
                             catalog_entry["project_id"], catalog_entry["project_id"]
                         )
-                    copied_rows += insert_row(connection, "local_thread_catalog", catalog_entry)
+                    is_updated = catalog_entry["thread_id"] in context.updated_thread_ids
+                    if is_updated:
+                        target_entry = connection.execute(
+                            "SELECT project_id FROM main.local_thread_catalog WHERE host_id = ? AND thread_id = ?",
+                            (LOCAL_CATALOG_HOST, catalog_entry["thread_id"]),
+                        ).fetchone()
+                        if target_entry is not None and target_entry[0] is not None:
+                            catalog_entry["project_id"] = target_entry[0]
+                    copied_rows += insert_row(connection, "local_thread_catalog", catalog_entry, replace=is_updated)
             # No forced full reconcile: it would flag threads that thread/list hides (empty preview) as missing.
             context.log(f"app catalog: local_thread_catalog +{copied_rows}")
 
@@ -811,7 +944,15 @@ class SettingsMerger:
     def merge_dictionary(self, scope: str, key: str, source_value: dict, map_key: Callable[[str], str] = str) -> None:
         target_value = self.target_value(scope, key) or {}
         merged_value = {map_key(entry_key): entry_value for entry_key, entry_value in source_value.items()}
+        updated_entries = {}
+        if key in SOURCE_WINS_FOR_UPDATED_SETTINGS:
+            updated_entries = {
+                entry_key: entry_value
+                for entry_key, entry_value in merged_value.items()
+                if any(thread_id in entry_key for thread_id in self.context.updated_thread_ids)
+            }
         merged_value.update(target_value)
+        merged_value.update(updated_entries)
         self.set_value(scope, key, merged_value)
 
     def merge_list(self, scope: str, key: str, source_value: list, map_item: Callable[[str], str] = str) -> None:
@@ -1046,8 +1187,10 @@ def merge_session_index(context: TransferContext, source_thread_ids: set[str]) -
     target_path = context.target_home / "session_index.jsonl"
     if not source_path.exists():
         return
-    target_lines = target_path.read_text().splitlines() if target_path.exists() else []
-    target_ids = {json.loads(line)["id"] for line in target_lines if line.strip()}
+    target_lines = [line for line in target_path.read_text().splitlines() if line.strip()] if target_path.exists() else []
+    # An updated thread's entries are replaced by the source's, which are newer.
+    kept_lines = [line for line in target_lines if json.loads(line)["id"] not in context.updated_thread_ids]
+    target_ids = {json.loads(line)["id"] for line in kept_lines}
     appended_lines = []
     for line in source_path.read_text().splitlines():
         if not line.strip():
@@ -1055,12 +1198,13 @@ def merge_session_index(context: TransferContext, source_thread_ids: set[str]) -
         thread_id = json.loads(line).get("id")
         if thread_id in source_thread_ids and thread_id not in target_ids:
             appended_lines.append(line)
-    context.log(f"session_index.jsonl: +{len(appended_lines)} lines")
-    if not context.apply or not appended_lines:
+    removed_lines = len(target_lines) - len(kept_lines)
+    context.log(f"session_index.jsonl: +{len(appended_lines)} -{removed_lines} lines")
+    if not context.apply or not (appended_lines or removed_lines):
         return
-    existing_text = target_path.read_text() if target_path.exists() else ""
-    separator = "" if not existing_text or existing_text.endswith("\n") else "\n"
-    target_path.write_text(f"{existing_text}{separator}" + "\n".join(appended_lines) + "\n")
+    kept_text = "\n".join(kept_lines) + "\n" if kept_lines else ""
+    appended_text = "\n".join(appended_lines) + "\n" if appended_lines else ""
+    target_path.write_text(kept_text + appended_text)
 
 
 def verify(context: TransferContext, transferred_threads: list[dict[str, object]]) -> None:
@@ -1075,6 +1219,11 @@ def verify(context: TransferContext, transferred_threads: list[dict[str, object]
             if rollout_path is None or not rollout_path.is_relative_to(context.target_home):
                 problems.append(f"thread {thread['id']} rollout path invalid: {row[0]}")
                 continue
+            if thread["id"] in context.updated_thread_ids:
+                source_rollout = find_rollout(Path(str(thread["rollout_path"])))
+                if source_rollout is None or not filecmp.cmp(source_rollout, rollout_path, shallow=False):
+                    problems.append(f"thread {thread['id']} updated rollout differs from the source")
+                    continue
             if rollout_path.suffix == COMPRESSED_ROLLOUT_SUFFIX:
                 source_rollout = context.source_home / rollout_path.relative_to(context.target_home)
                 if not (source_rollout.is_file() and filecmp.cmp(source_rollout, rollout_path, shallow=False)):
@@ -1120,6 +1269,10 @@ def transfer(context: TransferContext) -> None:
             if thread["id"] in pinned_ids and thread["id"] in target_rollout_paths:
                 context.log(f"  {thread['id']} is already in the target, its pin state there is left as is")
     new_threads = [thread for thread in wanted_threads if thread["id"] not in target_rollout_paths]
+    existing_threads = [thread for thread in wanted_threads if thread["id"] in target_rollout_paths]
+    existing_groups = classify_existing_threads(context, existing_threads, target_rollout_paths)
+    updated_threads = existing_groups["source_ahead"]
+    context.updated_thread_ids = {str(thread["id"]) for thread in updated_threads}
     transferred_threads = check_rollouts(context, new_threads)
     transferred_thread_ids = [str(thread["id"]) for thread in transferred_threads]
     skipped_ids = {str(thread["id"]) for thread in new_threads} - set(transferred_thread_ids)
@@ -1127,32 +1280,53 @@ def transfer(context: TransferContext) -> None:
     if context.pinned_only:
         context.selection = build_selection(context, available_threads)
     context.log(
-        f"{len(wanted_threads)} source threads, {len(wanted_threads) - len(new_threads)} already in target, "
+        f"{len(wanted_threads)} source threads, {len(existing_threads)} already in target "
+        f"({len(existing_groups['same'])} identical, {len(updated_threads)} to update, "
+        f"{len(existing_groups['target_ahead'])} newer in target, {len(existing_groups['diverged'])} diverged), "
         f"{len(skipped_ids)} skipped, {len(transferred_threads)} to transfer"
     )
     for thread in transferred_threads:
         archived = " (archived)" if thread["archived"] else ""
         label = thread["name"] or thread["title"] or ""
         context.log(f"  {thread['id']}  {label!s:.60}{archived}")
+    for thread in updated_threads:
+        label = thread["name"] or thread["title"] or ""
+        context.log(f"  {thread['id']}  {label!s:.60} (update: source history extends the target's)")
+    for thread in existing_groups["target_ahead"]:
+        context.log(f"  {thread['id']} left as is: the target already has more history than the source")
+    for thread in existing_groups["diverged"]:
+        print(
+            f"WARNING: thread {thread['id']} left as is, its history differs between source and target "
+            "(neither extends the other)"
+        )
+    for thread in existing_groups["source_missing"]:
+        print(f"WARNING: thread {thread['id']} left as is, its source rollout is missing")
     include_file = None
     if context.selection is not None:
         recorded_paths = (
-            target_rollout_paths.get(str(thread["id"]), Path(str(thread["rollout_path"]))) for thread in available_threads
+            Path(str(thread["rollout_path"]))
+            if str(thread["id"]) in context.updated_thread_ids
+            else target_rollout_paths.get(str(thread["id"]), Path(str(thread["rollout_path"])))
+            for thread in available_threads
         )
         include_file = selected_file_filter(context, context.selection, recorded_paths)
     if context.apply:
         create_backup(context)
+    written_thread_ids = transferred_thread_ids + sorted(context.updated_thread_ids)
     try:
+        replace_rollouts(context, updated_threads)
         for directory_name in (*ROLLOUT_DIRECTORIES, *THREAD_ASSET_DIRECTORIES):
             merge_directory_tree(context, directory_name, include_file)
-        project_mapping = merge_state_database(context, transferred_thread_ids)
+        project_mapping = merge_state_database(context, written_thread_ids)
         for file_name in (HISTORY_DATABASE, *AUXILIARY_THREAD_DATABASES):
-            merge_thread_database(context, file_name, transferred_thread_ids)
-        merge_catalog(context, transferred_thread_ids, project_mapping)
+            merge_thread_database(context, file_name, written_thread_ids)
+        merge_catalog(context, written_thread_ids, project_mapping)
         settings_merger = SettingsMerger(context, source_owner, target_owner, project_mapping)
         settings_merger.merge()
         settings_merger.write()
-        relevant_paths = project_mapping.root_paths | {str(thread["cwd"]) for thread in transferred_threads}
+        relevant_paths = project_mapping.root_paths | {
+            str(thread["cwd"]) for thread in (*transferred_threads, *updated_threads)
+        }
         merge_config(context, relevant_paths)
         merge_session_index(context, {str(thread["id"]) for thread in available_threads})
     finally:
@@ -1160,7 +1334,7 @@ def transfer(context: TransferContext) -> None:
     if not context.apply:
         print("Dry run complete. Re-run with --apply to write.")
         return
-    verify(context, transferred_threads)
+    verify(context, [*transferred_threads, *updated_threads])
     print(f"Restore with: {Path(sys.argv[0]).name} --target {context.target_home} --restore {context.backup_directory}")
 
 
@@ -1179,6 +1353,8 @@ def restore(backup_directory: Path, target_home: Path) -> None:
     for relative_path in sorted(manifest["created_directories"], key=len, reverse=True):
         with contextlib.suppress(OSError):
             (target_home / relative_path).rmdir()
+    for relative_path in manifest.get("replaced_files", []):
+        shutil.copy2(backup_directory / REPLACED_BACKUP_DIRECTORY / relative_path, target_home / relative_path)
     for relative_path in manifest["absent_files"]:
         remove_database_files(target_home / relative_path)
     for relative_path in manifest["backed_up_files"]:

@@ -9,7 +9,9 @@ from transfer_codex_sessions import (
     TransferContext,
     TransferError,
     collect_rollout_lineage,
+    compare_rollouts,
     merge_directory_tree,
+    replace_rollouts,
     selected_file_filter,
 )
 
@@ -107,6 +109,39 @@ class PinnedRolloutTransferTests(unittest.TestCase):
             self.copy_selected_files(pinned)
 
         self.assertFalse(self.target_path(pinned).exists())
+
+    def test_compare_rollouts_tells_extension_from_divergence(self):
+        source = self.source_home / "source.jsonl"
+        target = self.source_home / "target.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"one\ntwo\nthree\n")
+        for target_bytes, expected in (
+            (b"one\ntwo\nthree\n", "same"),
+            (b"one\ntwo\n", "source_ahead"),
+            (b"one\ntwo\nthree\nfour\n", "target_ahead"),
+            (b"one\nTWO\n", "diverged"),
+        ):
+            target.write_bytes(target_bytes)
+            self.assertEqual(compare_rollouts(source, target), expected, target_bytes)
+
+    def test_replace_rollouts_backs_up_the_old_file_and_overwrites_it(self):
+        source = self.write_rollout("sessions/2026/11/30", PINNED_THREAD_ID)
+        with source.open("a") as rollout_file:
+            rollout_file.write(json.dumps({"type": "response_item", "payload": "newer"}) + "\n")
+        old_content = source.read_bytes().split(b"\n", 1)[0] + b"\n"
+        existing = self.target_path(source)
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(old_content)
+        self.context.backup_directory = self.target_home.parent / "backup"
+        self.context.backup_directory.mkdir()
+
+        replace_rollouts(self.context, [{"id": PINNED_THREAD_ID, "rollout_path": str(source)}])
+
+        relative_path = self.context.relative_to_target(existing)
+        self.assertEqual(existing.read_bytes(), source.read_bytes())
+        self.assertEqual((self.context.backup_directory / "replaced" / relative_path).read_bytes(), old_content)
+        self.assertEqual(self.context.replaced_files, [relative_path])
+        self.assertEqual(self.context.created_files, [])
 
 
 if __name__ == "__main__":
