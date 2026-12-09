@@ -7,6 +7,9 @@ account-bound settings are never touched, so each home keeps its own login.
 
 Pass --pinned-only to copy just the pinned threads and the subagent threads they spawned.
 
+A pinned thread that ends up pinned in the target is unpinned in the source, so it is
+pinned in one home only. Pass --keep-source-pins to leave the source's pins alone.
+
 Defaults to a dry run. Pass --apply to write. Quit every ChatGPT app instance first.
 
     python3 transfer_codex_sessions.py --source ~/.chatgpt-2 --target ~/.chatgpt-3
@@ -22,12 +25,15 @@ import contextlib
 import datetime
 import filecmp
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import tomllib
+import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,7 +50,8 @@ BACKED_UP_DATABASES = (
     CATALOG_DATABASE,
     SETTINGS_DATABASE,
 )
-BACKED_UP_FILES = ("config.toml", "session_index.jsonl")
+DUPLICATES_FILE = "transfer_duplicates.json"
+BACKED_UP_FILES = ("config.toml", "session_index.jsonl", DUPLICATES_FILE)
 ROLLOUT_DIRECTORIES = ("sessions", "archived_sessions")
 THREAD_ASSET_DIRECTORIES = ("visualizations", "ambient-suggestions", "attachments", "generated_images")
 TRIGGER_MAINTAINED_TABLES = frozenset({"queued_thread_revisions"})
@@ -76,7 +83,8 @@ DICTIONARY_SETTINGS = frozenset(
 )
 OWNER_VALUE_DICTIONARY_SETTINGS = frozenset({"thread-projectless-output-directories", "thread-workspace-root-hints"})
 LIST_SETTINGS = frozenset({"projectless-thread-ids"})
-COPIED_IF_MISSING_SETTING_PREFIXES = ("thread-client-id-v1:", "thread-reference-capability:")
+CLIENT_THREAD_ID_SETTING_PREFIX = "thread-client-id-v1:"
+COPIED_IF_MISSING_SETTING_PREFIXES = (CLIENT_THREAD_ID_SETTING_PREFIX, "thread-reference-capability:")
 PROJECT_EXPANDED_SETTING_PREFIX = "sidebar-project-expanded-v1-codex:"
 UNIFIED_PROJECT_ORDER_PREFIX = "codex:project:"
 APP_SERVER_PROJECT_SETTING = "app-server-project-id-by-legacy-project-id-by-host"
@@ -97,7 +105,16 @@ TARGET_OWNED_THREAD_COLUMNS = (
 )
 # Per-thread settings where the source's entry replaces the target's for an updated thread.
 SOURCE_WINS_FOR_UPDATED_SETTINGS = frozenset({"thread-descriptions-v1", "thread-user-activity-times-v1"})
+ORDINAL_FIELD = re.compile(rb'"ordinal":\s*(\d+)')
+THREAD_ID_MAP_TABLE = "thread_id_map"
 PINNED_SECTION_NAME = "Pinned"
+# Settings (in any scope) listing pinned threads, by thread ID or by an item that contains it.
+PINNED_THREAD_LIST_SETTINGS = frozenset(
+    {"pinned-thread-ids", "app-server-pinned-thread-order-v1", "unified-sidebar-pinned-order-v1"}
+)
+# Source databases changed by unpinning, backed up under SOURCE_BACKUP_DIRECTORY.
+SOURCE_BACKUP_DIRECTORY = "source"
+SOURCE_BACKED_UP_DATABASES = (STATE_DATABASE, SETTINGS_DATABASE)
 ATTACHMENT_REFERENCE = re.compile(rb"attachments/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 BARE_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -119,11 +136,25 @@ class Selection:
 
 
 @dataclass
+class Duplicate:
+    """A source thread copied under a new thread ID because the target has a different history for it."""
+
+    new_id: str
+    head_path: Path
+    # Source rollout file -> target file, for the rollouts that belong to the thread itself.
+    files: dict[Path, Path]
+    # Old -> new identifiers to rewrite inside those rollouts: the thread ID and its rollout IDs.
+    id_replacements: dict[str, str]
+    title_suffix: str
+
+
+@dataclass
 class TransferContext:
     source_home: Path
     target_home: Path
     apply: bool
     pinned_only: bool = False
+    keep_source_pins: bool = False
     selection: Selection | None = None
     backup_directory: Path | None = None
     created_files: list[str] = field(default_factory=list)
@@ -134,7 +165,12 @@ class TransferContext:
     updated_thread_ids: set[str] = field(default_factory=set)
     # Target rollout files overwritten or removed by an update, saved under REPLACED_BACKUP_DIRECTORY.
     replaced_files: list[str] = field(default_factory=list)
-    replaced_paths: set[Path] = field(default_factory=set)
+    # Rollout paths (relative to either home) that are written by an update or a duplication, not by the plain copy.
+    handled_paths: set[Path] = field(default_factory=set)
+    # Threads whose history diverged between the homes: source thread ID -> its copy under a new ID.
+    duplicates: dict[str, Duplicate] = field(default_factory=dict)
+    # Source databases backed up before unpinning, relative to the source home.
+    source_backed_up_files: list[str] = field(default_factory=list)
 
     def log(self, message: str) -> None:
         prefix = "" if self.apply else "[dry-run] "
@@ -210,6 +246,16 @@ def load_transfer_thread_ids(
     connection.executemany(f"INSERT INTO temp.{table} (id) VALUES (?)", [(thread_id,) for thread_id in thread_ids])
 
 
+def load_thread_id_map(connection: sqlite3.Connection, context: TransferContext) -> None:
+    """Make the new IDs of duplicated threads available to SQL as temp.thread_id_map."""
+    connection.execute(f"CREATE TEMP TABLE IF NOT EXISTS {THREAD_ID_MAP_TABLE} (source_id TEXT PRIMARY KEY, target_id TEXT)")
+    connection.execute(f"DELETE FROM temp.{THREAD_ID_MAP_TABLE}")
+    connection.executemany(
+        f"INSERT INTO temp.{THREAD_ID_MAP_TABLE} (source_id, target_id) VALUES (?, ?)",
+        [(source_id, duplicate.new_id) for source_id, duplicate in context.duplicates.items()],
+    )
+
+
 def count_foreign_key_violations(connection: sqlite3.Connection) -> int:
     return len(connection.execute("PRAGMA main.foreign_key_check").fetchall())
 
@@ -240,14 +286,23 @@ def ensure_columns_compatible(connection: sqlite3.Connection, table: str, source
 
 
 def copy_thread_rows(connection: sqlite3.Connection, table: str, thread_column: str) -> int:
+    """Copy a table's rows for the transferred threads; a duplicated thread's rows get its new ID."""
     source_columns = table_columns(connection, "source", table)
     if not source_columns:
         return 0
     ensure_columns_compatible(connection, table, source_columns)
     column_list = ", ".join(quote_identifier(column) for column in source_columns)
+    id_columns = {thread_column, "parent_thread_id"}
+    select_list = ", ".join(
+        f"COALESCE((SELECT target_id FROM temp.{THREAD_ID_MAP_TABLE} WHERE source_id = {quote_identifier(column)}), "
+        f"{quote_identifier(column)})"
+        if column in id_columns
+        else quote_identifier(column)
+        for column in source_columns
+    )
     cursor = connection.execute(
         f"INSERT OR IGNORE INTO main.{quote_identifier(table)} ({column_list}) "
-        f"SELECT {column_list} FROM source.{quote_identifier(table)} "
+        f"SELECT {select_list} FROM source.{quote_identifier(table)} "
         f"WHERE {quote_identifier(thread_column)} IN (SELECT id FROM temp.transfer_thread_ids)"
     )
     return cursor.rowcount
@@ -336,7 +391,7 @@ def check_rollouts(context: TransferContext, transferred_threads: list[dict[str,
 
 
 def compare_rollouts(source_rollout: Path, target_rollout: Path) -> str:
-    """How the two copies of one thread's history relate: same, source_ahead, target_ahead or diverged."""
+    """How two copies of one rollout file relate: same, source_ahead, target_ahead or diverged."""
     if source_rollout.suffix == target_rollout.suffix and filecmp.cmp(source_rollout, target_rollout, shallow=False):
         return "same"
     source_bytes = read_rollout_bytes(source_rollout)
@@ -346,6 +401,40 @@ def compare_rollouts(source_rollout: Path, target_rollout: Path) -> str:
     if source_bytes.startswith(target_bytes):
         return "source_ahead"
     if target_bytes.startswith(source_bytes):
+        return "target_ahead"
+    return "diverged"
+
+
+def logical_history(head_path: Path, rollout_index: dict[str, Path]) -> dict[int, bytes]:
+    """A thread's lines by ordinal: the history it was based on, cut at its base offset, plus its own lines."""
+    history = {}
+    for line_number, line in enumerate(line for line in read_rollout_bytes(head_path).split(b"\n") if line):
+        ordinal_match = ORDINAL_FIELD.search(line[:300])
+        history[int(ordinal_match[1]) if ordinal_match else line_number] = line
+    base = read_history_base(head_path)
+    if base is None:
+        return history
+    base_rollout_id, end_ordinal = base
+    base_path = rollout_index.get(base_rollout_id)
+    if base_path is None:
+        raise TransferError(f"missing rollout {base_rollout_id} referenced by {head_path}")
+    base_history = {
+        ordinal: line for ordinal, line in logical_history(base_path, rollout_index).items() if ordinal < end_ordinal
+    }
+    return base_history | history
+
+
+def compare_histories(context: TransferContext, source_head: Path, target_head: Path) -> str:
+    """How a thread's whole history, base rollouts included, compares between the homes."""
+    source_history = logical_history(source_head, index_rollouts((context.source_home,)))
+    target_history = logical_history(target_head, index_rollouts((context.target_home,)))
+    if any(source_history[ordinal] != line for ordinal, line in target_history.items() if ordinal in source_history):
+        return "diverged"
+    if target_history.keys() == source_history.keys():
+        return "same"
+    if target_history.keys() < source_history.keys():
+        return "source_ahead"
+    if source_history.keys() < target_history.keys():
         return "target_ahead"
     return "diverged"
 
@@ -371,7 +460,12 @@ def classify_existing_threads(
             # The target row exists but its rollout file is gone: the source copy repairs it.
             groups["source_ahead"].append(thread)
             continue
-        groups[compare_rollouts(source_rollout, target_rollout)].append(thread)
+        try:
+            relation = compare_histories(context, source_rollout, target_rollout)
+        except TransferError as error:
+            print(f"WARNING: thread {thread['id']}: cannot compare histories ({error})")
+            relation = "diverged"
+        groups[relation].append(thread)
     return groups
 
 
@@ -386,41 +480,202 @@ def back_up_replaced_file(context: TransferContext, target_path: Path) -> None:
 
 
 def replace_rollouts(context: TransferContext, updated_threads: list[dict[str, object]]) -> None:
-    """Overwrite the target rollout of each updated thread with the source rollout that extends it."""
+    """Bring the target up to the source's rollouts of each updated thread: its own and the ones it builds on."""
     for thread in updated_threads:
-        source_rollout = find_rollout(Path(str(thread["rollout_path"])))
-        assert source_rollout is not None
-        target_rollout = rebase_into_target(context, str(source_rollout))
-        context.replaced_paths.add(target_rollout.relative_to(context.target_home))
-        existing_variants = [path for path in (target_rollout, other_rollout_variant(target_rollout)) if path.exists()]
+        recorded_path = Path(str(thread["rollout_path"]))
+        for source_rollout in sorted(collect_rollout_lineage([recorded_path], (context.source_home,))):
+            target_rollout = rebase_into_target(context, str(source_rollout))
+            existing_variants = [
+                path for path in (target_rollout, other_rollout_variant(target_rollout)) if path.exists()
+            ]
+            if existing_variants:
+                relation = compare_rollouts(source_rollout, existing_variants[0])
+                if relation == "diverged":
+                    raise TransferError(
+                        f"target has a different file at {existing_variants[0]} than the source's {source_rollout}"
+                    )
+                if relation in ("same", "target_ahead"):
+                    continue
+            context.handled_paths.add(target_rollout.relative_to(context.target_home))
+            if context.apply:
+                for existing_path in existing_variants:
+                    back_up_replaced_file(context, existing_path)
+                    existing_path.unlink()
+                create_directories(context, target_rollout.parent)
+                shutil.copy2(source_rollout, target_rollout)
+                if target_rollout not in existing_variants:
+                    context.created_files.append(context.relative_to_target(target_rollout))
+            action = "updated" if existing_variants else "added"
+            context.log(f"rollout {action}: {context.relative_to_target(target_rollout)}")
+
+
+def new_uuid7() -> str:
+    """A time-ordered UUID, like the app's own thread IDs."""
+    random_bits = int.from_bytes(os.urandom(10), "big") & ((1 << 74) - 1)
+    value = (int(time.time() * 1000) << 80) | (0x7 << 76) | ((random_bits >> 62) << 64) | (0b10 << 62)
+    return str(uuid.UUID(int=value | (random_bits & ((1 << 62) - 1))))
+
+
+def plan_duplicate(context: TransferContext, thread: dict[str, object]) -> Duplicate:
+    """Plan a copy of a source thread under a new thread ID, with every rollout of its own renamed to match.
+
+    Thread and rollout IDs are UUIDs of the same length, so replacing them inside a rollout keeps every
+    byte offset that the history database and history_base refer to valid.
+    """
+    thread_id = str(thread["id"])
+    head_path = find_rollout(Path(str(thread["rollout_path"])))
+    assert head_path is not None
+    new_id = new_uuid7()
+    id_replacements = {thread_id: new_id}
+    files = {}
+    for source_rollout in sorted(collect_rollout_lineage([head_path], (context.source_home,))):
+        file_name = ROLLOUT_FILE_NAME.fullmatch(source_rollout.name)
+        if file_name is None or file_name["thread_id"].lower() != thread_id.lower():
+            continue  # a rollout of another thread this one builds on: copied as it is
+        new_name = source_rollout.name.removesuffix(COMPRESSED_ROLLOUT_SUFFIX).replace(file_name["thread_id"], new_id)
+        if file_name["rollout_id"] is not None:
+            new_rollout_id = new_uuid7()
+            id_replacements[file_name["rollout_id"]] = new_rollout_id
+            new_name = new_name.replace(file_name["rollout_id"], new_rollout_id)
+        files[source_rollout] = rebase_into_target(context, str(source_rollout)).with_name(new_name)
+        context.handled_paths.add(source_rollout.relative_to(context.source_home))
+    if head_path not in files:
+        raise TransferError(f"rollout {head_path.name} does not belong to thread {thread_id}")
+    return Duplicate(new_id, files[head_path], files, id_replacements, f" (from {context.source_home.name})")
+
+
+def write_duplicate_rollouts(context: TransferContext, duplicate: Duplicate) -> None:
+    for source_rollout, target_rollout in duplicate.files.items():
+        content = read_rollout_bytes(source_rollout)
+        for old_id, new_id in duplicate.id_replacements.items():
+            content = content.replace(old_id.encode(), new_id.encode())
         if context.apply:
-            for existing_path in existing_variants:
-                back_up_replaced_file(context, existing_path)
-                existing_path.unlink()
             create_directories(context, target_rollout.parent)
-            shutil.copy2(source_rollout, target_rollout)
-            if target_rollout not in existing_variants:
-                context.created_files.append(context.relative_to_target(target_rollout))
-        context.log(f"rollout updated: {context.relative_to_target(target_rollout)}")
+            target_rollout.write_bytes(content)
+            shutil.copystat(source_rollout, target_rollout)
+            context.created_files.append(context.relative_to_target(target_rollout))
+        context.log(f"rollout duplicated: {context.relative_to_target(target_rollout)}")
 
 
-def read_pinned_thread_ids(context: TransferContext) -> set[str]:
-    with contextlib.closing(sqlite3.connect(read_only_uri(context.source_home / STATE_DATABASE), uri=True)) as connection:
-        columns = table_columns(connection, "main", "threads")
-        pinned_ids = set()
-        if "is_pinned" in columns:
-            pinned_ids.update(row[0] for row in connection.execute("SELECT id FROM threads WHERE is_pinned"))
-        if "thread_section_id" in columns:
-            rows = connection.execute(
-                "SELECT threads.id FROM threads JOIN thread_sections ON thread_sections.id = threads.thread_section_id "
-                "WHERE thread_sections.name = ?",
-                (PINNED_SECTION_NAME,),
-            )
-            pinned_ids.update(row[0] for row in rows)
-    raw_pinned = read_settings(context.source_home / SETTINGS_DATABASE).get(("global", "pinned-thread-ids"))
+def read_row_pinned_thread_ids(connection: sqlite3.Connection) -> set[str]:
+    """Threads pinned by their own row: is_pinned, or placed in the Pinned section."""
+    columns = table_columns(connection, "main", "threads")
+    pinned_ids = set()
+    if "is_pinned" in columns:
+        pinned_ids.update(row[0] for row in connection.execute("SELECT id FROM threads WHERE is_pinned"))
+    if "thread_section_id" in columns:
+        rows = connection.execute(
+            "SELECT threads.id FROM threads JOIN thread_sections ON thread_sections.id = threads.thread_section_id "
+            "WHERE thread_sections.name = ?",
+            (PINNED_SECTION_NAME,),
+        )
+        pinned_ids.update(row[0] for row in rows)
+    return pinned_ids
+
+
+def read_home_pinned_thread_ids(home: Path, *, rows_only: bool = False) -> set[str]:
+    with contextlib.closing(sqlite3.connect(read_only_uri(home / STATE_DATABASE), uri=True)) as connection:
+        pinned_ids = read_row_pinned_thread_ids(connection)
+    if rows_only:
+        return pinned_ids
+    raw_pinned = read_settings(home / SETTINGS_DATABASE).get(("global", "pinned-thread-ids"))
     if raw_pinned is not None:
         pinned_ids.update(json.loads(raw_pinned))
     return pinned_ids
+
+
+def read_pinned_thread_ids(context: TransferContext) -> set[str]:
+    return read_home_pinned_thread_ids(context.source_home)
+
+
+def pins_moved_to_target(
+    context: TransferContext,
+    source_pinned_ids: set[str],
+    copied_ids: set[str],
+    existing_ids: set[str],
+    target_pinned_before: set[str],
+) -> set[str]:
+    """Source-pinned threads that are (or, in a dry run, will be) pinned in the target after the transfer."""
+    if context.apply:
+        target_pinned = read_home_pinned_thread_ids(context.target_home)
+    else:
+        # A copied thread row brings its own pin; a thread already in the target keeps the target's.
+        source_row_pinned = read_home_pinned_thread_ids(context.source_home, rows_only=True)
+        target_pinned = set(target_pinned_before)
+        for thread_id in copied_ids & source_row_pinned:
+            duplicate = context.duplicates.get(thread_id)
+            target_pinned.add(thread_id if duplicate is None else duplicate.new_id)
+    moved = set()
+    for thread_id in source_pinned_ids & (copied_ids | existing_ids):
+        duplicate = context.duplicates.get(thread_id)
+        if (thread_id if duplicate is None else duplicate.new_id) in target_pinned:
+            moved.add(thread_id)
+    return moved
+
+
+def back_up_source_databases(context: TransferContext) -> None:
+    if context.backup_directory is None:
+        return
+    for relative_path in SOURCE_BACKED_UP_DATABASES:
+        source_path = context.source_home / relative_path
+        if not source_path.exists():
+            continue
+        backup_path = context.backup_directory / SOURCE_BACKUP_DIRECTORY / relative_path
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            contextlib.closing(sqlite3.connect(read_only_uri(source_path), uri=True)) as source_connection,
+            contextlib.closing(sqlite3.connect(backup_path)) as backup_connection,
+        ):
+            source_connection.backup(backup_connection)
+        context.source_backed_up_files.append(relative_path)
+    write_manifest(context)
+
+
+def unpin_in_source(context: TransferContext, thread_ids: set[str]) -> None:
+    """Unpin threads in the source home: clear their row pin and drop them from the pinned-thread settings."""
+    if not thread_ids:
+        return
+    for thread_id in sorted(thread_ids):
+        context.log(f"  {thread_id} unpinned in the source (pinned in the target)")
+    settings_changes = []
+    for (scope, key), raw_value in read_settings(context.source_home / SETTINGS_DATABASE).items():
+        if key not in PINNED_THREAD_LIST_SETTINGS:
+            continue
+        try:
+            value = json.loads(raw_value)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(value, list):
+            continue
+        kept = [item for item in value if not (isinstance(item, str) and any(i in item for i in thread_ids))]
+        if kept != value:
+            settings_changes.append((json.dumps(kept, ensure_ascii=False, separators=(",", ":")), scope, key))
+            context.log(f"source settings [{scope.split(':')[0]}] {key}: {len(value)} -> {len(kept)} entries")
+    if not context.apply:
+        return
+    back_up_source_databases(context)
+    with contextlib.closing(sqlite3.connect(context.source_home / STATE_DATABASE)) as connection:
+        columns = table_columns(connection, "main", "threads")
+        placeholders = ", ".join("?" for _ in thread_ids)
+        ids = sorted(thread_ids)
+        if "is_pinned" in columns:
+            connection.execute(f"UPDATE threads SET is_pinned = 0 WHERE id IN ({placeholders})", ids)
+        if "thread_section_id" in columns:
+            cleared = ", ".join(
+                f"{column} = NULL"
+                for column in ("thread_section_id", "section_position", "section_entered_at_ms")
+                if column in columns
+            )
+            connection.execute(
+                f"UPDATE threads SET {cleared} WHERE id IN ({placeholders}) AND thread_section_id IN "
+                "(SELECT id FROM thread_sections WHERE name = ?)",
+                [*ids, PINNED_SECTION_NAME],
+            )
+        connection.commit()
+    if settings_changes:
+        with contextlib.closing(sqlite3.connect(context.source_home / SETTINGS_DATABASE)) as connection:
+            connection.executemany("UPDATE settings SET value = ? WHERE scope = ? AND key = ?", settings_changes)
+            connection.commit()
 
 
 def add_spawned_thread_ids(context: TransferContext, thread_ids: set[str]) -> set[str]:
@@ -484,7 +739,8 @@ def index_rollouts(homes: tuple[Path, ...]) -> dict[str, Path]:
     return rollouts
 
 
-def read_base_rollout_id(path: Path) -> str | None:
+def read_history_base(path: Path) -> tuple[str, int] | None:
+    """The (rollout ID, end ordinal exclusive) this paginated rollout continues from, or None."""
     if path.suffix == COMPRESSED_ROLLOUT_SUFFIX:
         first_line = read_rollout_bytes(path).partition(b"\n")[0]
     else:
@@ -506,7 +762,13 @@ def read_base_rollout_id(path: Path) -> str | None:
     rollout_id = base.get("thread_id") if isinstance(base, dict) else None
     if not isinstance(rollout_id, str) or re.fullmatch(ROLLOUT_IDENTIFIER, rollout_id) is None:
         raise TransferError(f"invalid history_base rollout ID in {path}")
-    return rollout_id.lower()
+    end_ordinal = base.get("end_ordinal_exclusive")
+    return rollout_id.lower(), end_ordinal if isinstance(end_ordinal, int) else sys.maxsize
+
+
+def read_base_rollout_id(path: Path) -> str | None:
+    base = read_history_base(path)
+    return None if base is None else base[0]
 
 
 def collect_rollout_lineage(recorded_paths: Iterable[Path], homes: tuple[Path, ...]) -> set[Path]:
@@ -622,6 +884,7 @@ def write_manifest(context: TransferContext) -> None:
         "created_files": context.created_files,
         "created_directories": context.created_directories,
         "replaced_files": context.replaced_files,
+        "source_backed_up_files": context.source_backed_up_files,
     }
     (context.backup_directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
@@ -636,6 +899,14 @@ def create_directories(context: TransferContext, directory: Path) -> None:
         context.created_directories.append(context.relative_to_target(missing_directory))
 
 
+def rename_duplicated_thread_directories(context: TransferContext, relative_path: Path) -> Path:
+    """Thread assets live in directories named after the thread; a duplicated thread's go to its new ID."""
+    if relative_path.parts[0] in ROLLOUT_DIRECTORIES:
+        return relative_path
+    new_ids = {source_id: duplicate.new_id for source_id, duplicate in context.duplicates.items()}
+    return Path(*(new_ids.get(part, part) for part in relative_path.parts))
+
+
 def merge_directory_tree(
     context: TransferContext, directory_name: str, include: Callable[[Path], bool] | None = None
 ) -> None:
@@ -648,14 +919,14 @@ def merge_directory_tree(
         create_directories(context, context.target_home / directory_name)
     for source_path in sorted(source_directory.rglob("*")):
         relative_path = source_path.relative_to(context.source_home)
-        target_path = context.target_home / relative_path
+        target_path = context.target_home / rename_duplicated_thread_directories(context, relative_path)
         if source_path.is_dir():
             if context.apply and include is None:
                 create_directories(context, target_path)
             continue
         if include is not None and not include(relative_path):
             continue
-        if relative_path in context.replaced_paths:
+        if relative_path in context.handled_paths:
             continue
         if target_path.exists():
             if not filecmp.cmp(source_path, target_path, shallow=False):
@@ -739,6 +1010,7 @@ def merge_state_database(context: TransferContext, thread_ids: list[str]) -> Pro
     connection = open_merge_connection(context.target_home / STATE_DATABASE, context.source_home / STATE_DATABASE)
     with contextlib.closing(connection):
         load_transfer_thread_ids(connection, thread_ids)
+        load_thread_id_map(connection, context)
         with merge_transaction(connection, context):
             project_mapping = merge_projects(connection, context)
             threads = connection.execute(
@@ -757,6 +1029,12 @@ def merge_state_database(context: TransferContext, thread_ids: list[str]) -> Pro
                 if thread["id"] in context.updated_thread_ids:
                     updated_threads += update_thread_row(connection, thread)
                     continue
+                duplicate = context.duplicates.get(thread["id"])
+                if duplicate is not None:
+                    thread["id"] = duplicate.new_id
+                    thread["rollout_path"] = str(duplicate.head_path)
+                    if thread.get("name"):
+                        thread["name"] = f"{thread['name']}{duplicate.title_suffix}"
                 if thread["thread_section_id"] is not None:
                     section = connection.execute(
                         "SELECT * FROM source.thread_sections WHERE id = ?", (thread["thread_section_id"],)
@@ -803,6 +1081,12 @@ def create_thread_database_from_source(
                 )
                 row_count = target_connection.execute(f"SELECT COUNT(*) FROM {quote_identifier(table)}").fetchone()[0]
                 context.log(f"{target_path.name}: created with {table} {row_count} rows")
+            for source_id, duplicate in context.duplicates.items():
+                for table in thread_tables(target_connection, "main"):
+                    target_connection.execute(
+                        f"UPDATE {quote_identifier(table)} SET thread_id = ? WHERE thread_id = ?",
+                        (duplicate.new_id, source_id),
+                    )
             target_connection.commit()
 
 
@@ -817,6 +1101,7 @@ def merge_thread_database(context: TransferContext, file_name: str, thread_ids: 
     connection = open_merge_connection(target_path, source_path)
     with contextlib.closing(connection):
         load_transfer_thread_ids(connection, thread_ids)
+        load_thread_id_map(connection, context)
         # The thread history projection is tied to byte offsets in the rollout, so an updated thread's rows
         # must be replaced together with its rollout. The other databases only get missing rows.
         replaced_ids = context.updated_thread_ids if file_name == HISTORY_DATABASE else set()
@@ -869,6 +1154,10 @@ def merge_catalog(context: TransferContext, thread_ids: list[str], project_mappi
                         catalog_entry["project_id"] = project_mapping.app_server.get(
                             catalog_entry["project_id"], catalog_entry["project_id"]
                         )
+                    duplicate = context.duplicates.get(catalog_entry["thread_id"])
+                    if duplicate is not None:
+                        catalog_entry["thread_id"] = duplicate.new_id
+                        catalog_entry["display_title"] = f"{catalog_entry['display_title']}{duplicate.title_suffix}"
                     is_updated = catalog_entry["thread_id"] in context.updated_thread_ids
                     if is_updated:
                         target_entry = connection.execute(
@@ -1104,14 +1393,23 @@ class SettingsMerger:
             return
         self.set_value(scope, key, source_value)
 
+    def map_duplicated_thread_ids(self, text: str) -> str:
+        for source_id, duplicate in self.context.duplicates.items():
+            text = text.replace(source_id, duplicate.new_id)
+        return text
+
     def merge(self) -> None:
         self.build_legacy_project_mapping()
         for (source_scope, key), raw_value in sorted(self.source_settings.items()):
+            if self.context.duplicates and key.startswith(CLIENT_THREAD_ID_SETTING_PREFIX):
+                # A client ID identifies one thread; the duplicate must not share the original's.
+                if any(source_id in key for source_id in self.context.duplicates):
+                    continue
             try:
-                source_value = json.loads(raw_value)
+                source_value = json.loads(self.map_duplicated_thread_ids(raw_value))
             except json.JSONDecodeError:
                 continue
-            self.merge_setting(source_scope, key, source_value)
+            self.merge_setting(source_scope, self.map_duplicated_thread_ids(key), source_value)
 
     def write(self) -> None:
         for (scope, key), value in sorted(self.changes.items()):
@@ -1195,8 +1493,15 @@ def merge_session_index(context: TransferContext, source_thread_ids: set[str]) -
     for line in source_path.read_text().splitlines():
         if not line.strip():
             continue
-        thread_id = json.loads(line).get("id")
-        if thread_id in source_thread_ids and thread_id not in target_ids:
+        entry = json.loads(line)
+        thread_id = entry.get("id")
+        duplicate = context.duplicates.get(thread_id)
+        if duplicate is not None:
+            entry["id"] = duplicate.new_id
+            if entry.get("thread_name"):
+                entry["thread_name"] = f"{entry['thread_name']}{duplicate.title_suffix}"
+            appended_lines.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+        elif thread_id in source_thread_ids and thread_id not in target_ids:
             appended_lines.append(line)
     removed_lines = len(target_lines) - len(kept_lines)
     context.log(f"session_index.jsonl: +{len(appended_lines)} -{removed_lines} lines")
@@ -1205,6 +1510,25 @@ def merge_session_index(context: TransferContext, source_thread_ids: set[str]) -
     kept_text = "\n".join(kept_lines) + "\n" if kept_lines else ""
     appended_text = "\n".join(appended_lines) + "\n" if appended_lines else ""
     target_path.write_text(kept_text + appended_text)
+
+
+def read_recorded_duplicates(context: TransferContext) -> dict[str, str]:
+    """Source thread ID -> ID of its copy in the target, from earlier runs from the same source home."""
+    path = context.target_home / DUPLICATES_FILE
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text()).get(str(context.source_home), {})
+
+
+def record_duplicates(context: TransferContext) -> None:
+    if not context.duplicates:
+        return
+    path = context.target_home / DUPLICATES_FILE
+    recorded = json.loads(path.read_text()) if path.exists() else {}
+    recorded.setdefault(str(context.source_home), {}).update(
+        {source_id: duplicate.new_id for source_id, duplicate in context.duplicates.items()}
+    )
+    path.write_text(json.dumps(recorded, indent=2) + "\n")
 
 
 def verify(context: TransferContext, transferred_threads: list[dict[str, object]]) -> None:
@@ -1257,9 +1581,11 @@ def transfer(context: TransferContext) -> None:
     source_owner, target_owner = read_settings_owners(context)
     source_threads = read_source_threads(context)
     target_rollout_paths = read_target_rollout_paths(context)
+    source_pinned_ids = read_pinned_thread_ids(context) & {str(thread["id"]) for thread in source_threads}
+    target_pinned_before = read_home_pinned_thread_ids(context.target_home)
     wanted_threads = source_threads
     if context.pinned_only:
-        pinned_ids = read_pinned_thread_ids(context) & {str(thread["id"]) for thread in source_threads}
+        pinned_ids = source_pinned_ids
         if not pinned_ids:
             raise TransferError("the source home has no pinned threads")
         selected_ids = add_spawned_thread_ids(context, pinned_ids)
@@ -1267,22 +1593,33 @@ def transfer(context: TransferContext) -> None:
         context.log(f"pinned only: {len(pinned_ids)} pinned threads, {len(wanted_threads) - len(pinned_ids)} spawned by them")
         for thread in wanted_threads:
             if thread["id"] in pinned_ids and thread["id"] in target_rollout_paths:
-                context.log(f"  {thread['id']} is already in the target, its pin state there is left as is")
+                pin_note = "" if thread["id"] in target_pinned_before else ", so it stays pinned in the source"
+                context.log(f"  {thread['id']} is already in the target, its pin state there is left as is{pin_note}")
     new_threads = [thread for thread in wanted_threads if thread["id"] not in target_rollout_paths]
     existing_threads = [thread for thread in wanted_threads if thread["id"] in target_rollout_paths]
     existing_groups = classify_existing_threads(context, existing_threads, target_rollout_paths)
     updated_threads = existing_groups["source_ahead"]
     context.updated_thread_ids = {str(thread["id"]) for thread in updated_threads}
+    recorded_duplicates = read_recorded_duplicates(context)
+    already_duplicated = [
+        thread
+        for thread in existing_groups["diverged"]
+        if recorded_duplicates.get(str(thread["id"])) in target_rollout_paths
+    ]
+    duplicated_threads = [thread for thread in existing_groups["diverged"] if thread not in already_duplicated]
+    context.duplicates = {str(thread["id"]): plan_duplicate(context, thread) for thread in duplicated_threads}
     transferred_threads = check_rollouts(context, new_threads)
     transferred_thread_ids = [str(thread["id"]) for thread in transferred_threads]
     skipped_ids = {str(thread["id"]) for thread in new_threads} - set(transferred_thread_ids)
     available_threads = [thread for thread in wanted_threads if str(thread["id"]) not in skipped_ids]
     if context.pinned_only:
         context.selection = build_selection(context, available_threads)
+        context.selection.thread_ids |= {duplicate.new_id for duplicate in context.duplicates.values()}
     context.log(
         f"{len(wanted_threads)} source threads, {len(existing_threads)} already in target "
         f"({len(existing_groups['same'])} identical, {len(updated_threads)} to update, "
-        f"{len(existing_groups['target_ahead'])} newer in target, {len(existing_groups['diverged'])} diverged), "
+        f"{len(existing_groups['target_ahead'])} newer in target, {len(existing_groups['diverged'])} diverged "
+        f"-> {len(duplicated_threads)} to duplicate), "
         f"{len(skipped_ids)} skipped, {len(transferred_threads)} to transfer"
     )
     for thread in transferred_threads:
@@ -1294,10 +1631,16 @@ def transfer(context: TransferContext) -> None:
         context.log(f"  {thread['id']}  {label!s:.60} (update: source history extends the target's)")
     for thread in existing_groups["target_ahead"]:
         context.log(f"  {thread['id']} left as is: the target already has more history than the source")
-    for thread in existing_groups["diverged"]:
-        print(
-            f"WARNING: thread {thread['id']} left as is, its history differs between source and target "
-            "(neither extends the other)"
+    for thread in duplicated_threads:
+        duplicate = context.duplicates[str(thread["id"])]
+        label = thread["name"] or thread["title"] or ""
+        context.log(
+            f"  {thread['id']}  {label!s:.60} (duplicate as {duplicate.new_id}: "
+            "the histories differ between source and target)"
+        )
+    for thread in already_duplicated:
+        context.log(
+            f"  {thread['id']} left as is: already duplicated as {recorded_duplicates[str(thread['id'])]} by an earlier run"
         )
     for thread in existing_groups["source_missing"]:
         print(f"WARNING: thread {thread['id']} left as is, its source rollout is missing")
@@ -1312,9 +1655,11 @@ def transfer(context: TransferContext) -> None:
         include_file = selected_file_filter(context, context.selection, recorded_paths)
     if context.apply:
         create_backup(context)
-    written_thread_ids = transferred_thread_ids + sorted(context.updated_thread_ids)
+    written_thread_ids = transferred_thread_ids + sorted(context.updated_thread_ids) + sorted(context.duplicates)
     try:
         replace_rollouts(context, updated_threads)
+        for duplicate in context.duplicates.values():
+            write_duplicate_rollouts(context, duplicate)
         for directory_name in (*ROLLOUT_DIRECTORIES, *THREAD_ASSET_DIRECTORIES):
             merge_directory_tree(context, directory_name, include_file)
         project_mapping = merge_state_database(context, written_thread_ids)
@@ -1325,16 +1670,32 @@ def transfer(context: TransferContext) -> None:
         settings_merger.merge()
         settings_merger.write()
         relevant_paths = project_mapping.root_paths | {
-            str(thread["cwd"]) for thread in (*transferred_threads, *updated_threads)
+            str(thread["cwd"]) for thread in (*transferred_threads, *updated_threads, *duplicated_threads)
         }
         merge_config(context, relevant_paths)
         merge_session_index(context, {str(thread["id"]) for thread in available_threads})
+        if context.apply:
+            record_duplicates(context)
     finally:
         write_manifest(context)
+    copied_ids = set(transferred_thread_ids) | set(context.duplicates)
+    existing_ids = {str(thread["id"]) for thread in existing_threads}
     if not context.apply:
+        if not context.keep_source_pins:
+            unpin_in_source(
+                context, pins_moved_to_target(context, source_pinned_ids, copied_ids, existing_ids, target_pinned_before)
+            )
         print("Dry run complete. Re-run with --apply to write.")
         return
-    verify(context, [*transferred_threads, *updated_threads])
+    duplicated_rows = [{**thread, "id": context.duplicates[str(thread["id"])].new_id} for thread in duplicated_threads]
+    verify(context, [*transferred_threads, *updated_threads, *duplicated_rows])
+    if not context.keep_source_pins:
+        try:
+            unpin_in_source(
+                context, pins_moved_to_target(context, source_pinned_ids, copied_ids, existing_ids, target_pinned_before)
+            )
+        finally:
+            write_manifest(context)
     print(f"Restore with: {Path(sys.argv[0]).name} --target {context.target_home} --restore {context.backup_directory}")
 
 
@@ -1363,6 +1724,13 @@ def restore(backup_directory: Path, target_home: Path) -> None:
             remove_database_files(target_path)
         shutil.copy2(backup_directory / relative_path, target_path)
     print(f"Restored {target_home} from {backup_directory}")
+    source_home = Path(manifest["source_home"])
+    for relative_path in manifest.get("source_backed_up_files", []):
+        source_path = source_home / relative_path
+        remove_database_files(source_path)
+        shutil.copy2(backup_directory / SOURCE_BACKUP_DIRECTORY / relative_path, source_path)
+    if manifest.get("source_backed_up_files"):
+        print(f"Restored the pins of {source_home} from {backup_directory}")
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -1370,6 +1738,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--source", type=Path, help="CODEX_HOME to copy threads from")
     parser.add_argument("--target", type=Path, required=True, help="CODEX_HOME to copy threads into")
     parser.add_argument("--pinned-only", action="store_true", help="copy only pinned threads and their subagent threads")
+    parser.add_argument(
+        "--keep-source-pins",
+        action="store_true",
+        help="leave transferred pinned threads pinned in the source too (default: unpin them there)",
+    )
     parser.add_argument("--apply", action="store_true", help="write changes (default is a dry run)")
     parser.add_argument("--restore", type=Path, metavar="BACKUP_DIRECTORY", help="undo a previous --apply run")
     arguments = parser.parse_args()
@@ -1390,6 +1763,7 @@ def main() -> int:
             target_home=target_home,
             apply=arguments.apply,
             pinned_only=arguments.pinned_only,
+            keep_source_pins=arguments.keep_source_pins,
         )
         transfer(context)
     except TransferError as error:

@@ -1,7 +1,9 @@
 import json
 import shutil
+import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from transfer_codex_sessions import (
@@ -9,9 +11,19 @@ from transfer_codex_sessions import (
     TransferContext,
     TransferError,
     collect_rollout_lineage,
+    Duplicate,
+    compare_histories,
     compare_rollouts,
     merge_directory_tree,
+    new_uuid7,
+    pins_moved_to_target,
+    read_home_pinned_thread_ids,
+    restore,
+    unpin_in_source,
+    plan_duplicate,
+    rename_duplicated_thread_directories,
     replace_rollouts,
+    write_duplicate_rollouts,
     selected_file_filter,
 )
 
@@ -142,6 +154,198 @@ class PinnedRolloutTransferTests(unittest.TestCase):
         self.assertEqual((self.context.backup_directory / "replaced" / relative_path).read_bytes(), old_content)
         self.assertEqual(self.context.replaced_files, [relative_path])
         self.assertEqual(self.context.created_files, [])
+
+    def write_history(self, home, path, lines, history_base=None):
+        """A rollout whose lines carry consecutive ordinals starting at first_ordinal (or 0)."""
+        first_ordinal, entries = lines
+        metadata = {"id": PINNED_THREAD_ID}
+        if history_base is not None:
+            metadata["history_base"] = history_base
+        records = [{"ordinal": first_ordinal, "type": "session_meta", "payload": metadata}]
+        records += [
+            {"ordinal": first_ordinal + 1 + number, "type": "event_msg", "payload": {"text": text, "thread_id": PINNED_THREAD_ID}}
+            for number, text in enumerate(entries)
+        ]
+        file_path = home / path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text("".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records))
+        return file_path
+
+    def test_paginated_source_that_builds_on_a_longer_base_extends_a_shorter_target(self):
+        name = f"sessions/rollout-2026-11-30T13-12-10-{PINNED_THREAD_ID}.jsonl"
+        target_head = self.write_history(self.target_home, name, (0, ["a", "b"]))
+        # The source kept going (a, b, c, d), then branched off after ordinal 3 with a new rollout.
+        self.write_history(self.source_home, name, (0, ["a", "b", "c", "d"]))
+        source_head = self.write_history(
+            self.source_home,
+            f"sessions/rollout-2026-12-01T13-12-10-{PINNED_THREAD_ID}_{REVERTED_ROLLOUT_ID}.jsonl",
+            (4, ["e"]),
+            {"thread_id": PINNED_THREAD_ID, "end_ordinal_exclusive": 4, "end_byte_offset": 1},
+        )
+
+        self.assertEqual(compare_histories(self.context, source_head, target_head), "source_ahead")
+        self.assertEqual(compare_histories(self.context, target_head, source_head), "target_ahead")
+
+    def test_histories_that_continued_differently_diverge(self):
+        name = f"sessions/rollout-2026-11-30T13-12-10-{PINNED_THREAD_ID}.jsonl"
+        target_head = self.write_history(self.target_home, name, (0, ["a", "b", "target"]))
+        source_head = self.write_history(self.source_home, name, (0, ["a", "b", "source"]))
+
+        self.assertEqual(compare_histories(self.context, source_head, target_head), "diverged")
+
+    def test_duplicate_gets_a_new_thread_id_everywhere_in_its_rollouts(self):
+        base = self.write_history(
+            self.source_home, f"sessions/rollout-2026-11-30T13-12-10-{PINNED_THREAD_ID}.jsonl", (0, ["a", "b"])
+        )
+        head = self.write_history(
+            self.source_home,
+            f"sessions/rollout-2026-12-01T13-12-10-{PINNED_THREAD_ID}_{REVERTED_ROLLOUT_ID}.jsonl",
+            (3, ["c"]),
+            {"thread_id": PINNED_THREAD_ID, "end_ordinal_exclusive": 3, "end_byte_offset": 1},
+        )
+
+        duplicate = plan_duplicate(self.context, {"id": PINNED_THREAD_ID, "rollout_path": str(head)})
+        self.context.duplicates[PINNED_THREAD_ID] = duplicate
+        write_duplicate_rollouts(self.context, duplicate)
+
+        uuid_pattern = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        self.assertRegex(duplicate.new_id, uuid_pattern)
+        self.assertNotEqual(duplicate.new_id, PINNED_THREAD_ID)
+        self.assertEqual(set(duplicate.files), {base, head})
+        new_head, new_base = duplicate.files[head], duplicate.files[base]
+        self.assertEqual(duplicate.head_path, new_head)
+        self.assertIn(duplicate.new_id, new_base.name)
+        self.assertNotIn(PINNED_THREAD_ID, new_head.name)
+        self.assertNotIn(REVERTED_ROLLOUT_ID, new_head.name)
+        for source_file, new_file in duplicate.files.items():
+            content = new_file.read_text()
+            self.assertNotIn(PINNED_THREAD_ID, content)
+            self.assertNotIn(REVERTED_ROLLOUT_ID, content)
+            self.assertEqual(len(content), len(source_file.read_text()))  # byte offsets stay valid
+        base_reference = json.loads(new_head.read_text().splitlines()[0])["payload"]["history_base"]
+        self.assertEqual(base_reference["thread_id"], duplicate.new_id)
+        self.assertEqual(
+            self.context.handled_paths, {path.relative_to(self.source_home) for path in (base, head)}
+        )
+
+    def test_thread_asset_directories_follow_the_duplicate_id(self):
+        self.context.duplicates[PINNED_THREAD_ID] = Duplicate(ORIGINAL_THREAD_ID, Path("head"), {}, {}, "")
+
+        renamed = rename_duplicated_thread_directories(self.context, Path("visualizations/2026/12/04") / PINNED_THREAD_ID / "chart.html")
+        rollout = Path("sessions") / f"{PINNED_THREAD_ID}.jsonl"
+
+        self.assertEqual(renamed, Path("visualizations/2026/12/04") / ORIGINAL_THREAD_ID / "chart.html")
+        self.assertEqual(rename_duplicated_thread_directories(self.context, rollout), rollout)
+
+    def test_new_uuid7_is_a_time_ordered_version_7_uuid(self):
+        first, second = new_uuid7(), new_uuid7()
+
+        for value in (first, second):
+            self.assertRegex(value, r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertNotEqual(first, second)
+        self.assertLessEqual(first[:13], second[:13])
+
+
+class SourcePinTests(unittest.TestCase):
+    PINNED_SECTION_ID = "section-pinned"
+
+    def setUp(self):
+        temporary_directory = tempfile.TemporaryDirectory(prefix=".tmp_transfer-tests-")
+        self.addCleanup(temporary_directory.cleanup)
+        root = Path(temporary_directory.name)
+        self.source_home = root / "source"
+        self.target_home = root / "target"
+        for home in (self.source_home, self.target_home):
+            home.mkdir()
+            with sqlite3.connect(home / "state_5.sqlite") as connection:
+                connection.executescript(
+                    "CREATE TABLE thread_sections (id TEXT PRIMARY KEY, name TEXT NOT NULL);"
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, is_pinned INTEGER NOT NULL DEFAULT 0, "
+                    "thread_section_id TEXT, section_position INTEGER, section_entered_at_ms INTEGER);"
+                    f"INSERT INTO thread_sections VALUES ('{self.PINNED_SECTION_ID}', 'Pinned');"
+                )
+            with sqlite3.connect(home / ".codex-global-state.sqlite") as connection:
+                connection.execute("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY (scope, key))")
+        self.backup_directory = root / "backup"
+        self.backup_directory.mkdir()
+
+    def add_thread(self, home, thread_id, *, pinned):
+        with sqlite3.connect(home / "state_5.sqlite") as connection:
+            connection.execute(
+                "INSERT INTO threads VALUES (?, 0, ?, ?, ?)",
+                (thread_id, self.PINNED_SECTION_ID, 1000000, 1) if pinned else (thread_id, None, None, None),
+            )
+
+    def set_setting(self, home, scope, key, value):
+        with sqlite3.connect(home / ".codex-global-state.sqlite") as connection:
+            connection.execute("INSERT INTO settings VALUES (?, ?, ?)", (scope, key, json.dumps(value)))
+
+    def context(self, apply):
+        context = TransferContext(self.source_home, self.target_home, apply=apply)
+        context.backup_directory = self.backup_directory
+        return context
+
+    def test_pin_moves_from_source_to_target_and_restore_brings_it_back(self):
+        self.add_thread(self.source_home, PINNED_THREAD_ID, pinned=True)
+        self.add_thread(self.source_home, UNRELATED_THREAD_ID, pinned=True)
+        self.add_thread(self.target_home, PINNED_THREAD_ID, pinned=True)
+        owner_scope = "electron-owner-atoms:owner"
+        self.set_setting(self.source_home, "global", "pinned-thread-ids", [PINNED_THREAD_ID, UNRELATED_THREAD_ID])
+        self.set_setting(self.source_home, owner_scope, "app-server-pinned-thread-order-v1", [PINNED_THREAD_ID])
+        self.set_setting(
+            self.source_home, owner_scope, "unified-sidebar-pinned-order-v1", [f"codex:thread:local:{PINNED_THREAD_ID}"]
+        )
+        pinned_ids = {PINNED_THREAD_ID, UNRELATED_THREAD_ID}
+        context = self.context(apply=True)
+        # The unrelated thread was not transferred, so it keeps its pin in the source.
+        moved = pins_moved_to_target(context, pinned_ids, {PINNED_THREAD_ID}, set(), set())
+        self.assertEqual(moved, {PINNED_THREAD_ID})
+
+        unpin_in_source(context, moved)
+
+        self.assertEqual(read_home_pinned_thread_ids(self.source_home), {UNRELATED_THREAD_ID})
+        with sqlite3.connect(self.source_home / ".codex-global-state.sqlite") as connection:
+            settings = {key: json.loads(value) for key, value in connection.execute("SELECT key, value FROM settings")}
+        self.assertEqual(
+            settings,
+            {
+                "pinned-thread-ids": [UNRELATED_THREAD_ID],
+                "app-server-pinned-thread-order-v1": [],
+                "unified-sidebar-pinned-order-v1": [],
+            },
+        )
+        self.assertEqual(read_home_pinned_thread_ids(self.target_home), {PINNED_THREAD_ID})
+
+        (self.backup_directory / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "source_home": str(self.source_home),
+                    "target_home": str(self.target_home),
+                    "backed_up_files": [],
+                    "absent_files": [],
+                    "created_files": [],
+                    "created_directories": [],
+                    "source_backed_up_files": context.source_backed_up_files,
+                }
+            )
+        )
+        with unittest.mock.patch("transfer_codex_sessions.ensure_app_closed"):
+            restore(self.backup_directory, self.target_home)
+        self.assertEqual(read_home_pinned_thread_ids(self.source_home), pinned_ids)
+
+    def test_dry_run_predicts_pins_without_touching_the_source(self):
+        self.add_thread(self.source_home, PINNED_THREAD_ID, pinned=True)
+        self.add_thread(self.source_home, ORIGINAL_THREAD_ID, pinned=True)
+        self.add_thread(self.target_home, ORIGINAL_THREAD_ID, pinned=False)
+        context = self.context(apply=False)
+        # A new thread brings its pin along; one already in the target unpinned there stays pinned in the source.
+        moved = pins_moved_to_target(
+            context, {PINNED_THREAD_ID, ORIGINAL_THREAD_ID}, {PINNED_THREAD_ID}, {ORIGINAL_THREAD_ID}, set()
+        )
+        self.assertEqual(moved, {PINNED_THREAD_ID})
+        unpin_in_source(context, moved)
+        self.assertEqual(read_home_pinned_thread_ids(self.source_home), {PINNED_THREAD_ID, ORIGINAL_THREAD_ID})
+        self.assertFalse(context.source_backed_up_files)
 
 
 if __name__ == "__main__":
